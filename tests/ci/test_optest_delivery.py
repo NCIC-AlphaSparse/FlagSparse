@@ -14,6 +14,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import yaml
 
+import run_flagsparse_pytest as runner
 from tools import delivery_variants, optest_delivery
 from tools.optest_delivery import _write_delivery_summary, run_delivery
 
@@ -23,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.parametrize(
     "op,flavor,as_directory,uses_matrix_timeout",
     [
+        ("spmm_coo", "performance", True, True),
+        ("spmm_coo", "performance", False, False),
         ("spmm_csr", "performance", True, True),
         ("sddmm_csr", "performance", True, True),
         ("spmm_csr", "accuracy", True, False),
@@ -57,6 +60,125 @@ def test_optest_ascend_benchmark_timeout(
     else:
         assert result["env"] == env
         assert result["timeout"] == 3600
+
+
+@pytest.mark.parametrize(
+    "first_case,second_case,expected_status",
+    [
+        (("PASS", True), ("PASS", False), "TIMEOUT"),
+        ((None, True), ("PASS", False), "TIMEOUT"),
+        ((None, True), (None, True), "TIMEOUT"),
+        (("FAIL", False), ("PASS", False), "FAIL"),
+    ],
+    ids=["checkpoint", "stale-checkpoint", "all-timeout", "failed-row"],
+)
+def test_ascend_coo_matrix_results(
+    tmp_path, monkeypatch, first_case, second_case, expected_status
+):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    output = tmp_path / "output"
+    csv_path = output / "performance.csv"
+    json_path = output / "performance_result.json"
+    cases = {"first.mtx": first_case, "second.mtx": second_case}
+    header = "dtype,matrix,shape,triton_ms,pytorch_ms,speedup,status\n"
+    for index, name in enumerate(cases):
+        matrix = inputs / name
+        matrix.touch()
+        matrix_dir = output / "bell_cases" / f"{index:04d}_{matrix.stem}"
+        matrix_dir.mkdir(parents=True)
+        (matrix_dir / "performance.csv").write_text(
+            header + f"float32,{name},spmm_coo,99,2,0.02,PASS\n", encoding="utf-8"
+        )
+    csv_path.write_text(header, encoding="utf-8")
+    json_path.write_text('{"spmm_coo": {"result": "passed"}}', encoding="utf-8")
+
+    def run_subprocess(command, **kwargs):
+        name = Path(command[command.index("--input") + 1]).name
+        status, timed_out = cases[name]
+        if status:
+            case_csv = Path(command[command.index("--csv-summary") + 1])
+            case_csv.write_text(
+                header + f"float32,{name},spmm_coo,1,2,2,{status}\n", encoding="utf-8"
+            )
+        return (runner.TIMEOUT_RETURN_CODE if timed_out else 0), "", "", 1.0, timed_out
+
+    monkeypatch.setattr(runner, "run_subprocess", run_subprocess)
+    monkeypatch.setattr(runner, "_SCALED_BASELINE", None)
+    monkeypatch.setenv("FLAGSPARSE_BACKEND", "ascend")
+    result = runner.run_performance(
+        project_root=ROOT,
+        op="spmm_coo",
+        gpu_id=None,
+        template=None,
+        op_dir=output,
+        benchmark_input=inputs,
+        warmup=5,
+        iters=20,
+        extra_args=[],
+        timeout=300,
+    )
+
+    timed_out = [name for name, (_, timeout) in cases.items() if timeout]
+    expected_rows = {
+        name: ("1", status) for name, (status, _) in cases.items() if status is not None
+    }
+    assert result["status"] == expected_status
+    assert result["timed_out_matrices"] == timed_out
+    assert result["completed_matrix_count"] == len(cases) - len(timed_out)
+    assert all(name in result["reason"] for name in timed_out)
+    assert {
+        row["matrix"]: (row["triton_ms"], row["status"])
+        for row in result.get("records", [])
+    } == expected_rows
+    if expected_rows:
+        assert csv_path.is_file()
+        assert json.loads(json_path.read_text())["spmm_coo"]["result"] == (
+            expected_status.lower()
+        )
+    else:
+        assert result["data_path"] is None
+        assert not csv_path.exists()
+        assert not json_path.exists()
+
+
+@pytest.mark.parametrize("has_checkpoint", [True, False])
+def test_ascend_coo_single_input_timeout(tmp_path, monkeypatch, has_checkpoint):
+    matrix = tmp_path / "matrix.mtx"
+    matrix.touch()
+    csv_path = tmp_path / "performance.csv"
+    header = "dtype,matrix,shape,triton_ms,pytorch_ms,speedup,status\n"
+    csv_path.write_text(
+        header + "float32,matrix.mtx,spmm_coo,99,2,0.02,PASS\n", encoding="utf-8"
+    )
+
+    def run_subprocess(command, **kwargs):
+        if has_checkpoint:
+            csv_path.write_text(
+                header + "float32,matrix.mtx,spmm_coo,1,2,2,PASS\n", encoding="utf-8"
+            )
+        return runner.TIMEOUT_RETURN_CODE, "", "", 1.0, True
+
+    monkeypatch.setattr(runner, "run_subprocess", run_subprocess)
+    monkeypatch.setattr(runner, "_SCALED_BASELINE", None)
+    monkeypatch.setenv("FLAGSPARSE_BACKEND", "ascend")
+    result = runner.run_performance(
+        project_root=ROOT,
+        op="spmm_coo",
+        gpu_id=None,
+        template=None,
+        op_dir=tmp_path,
+        benchmark_input=matrix,
+        warmup=5,
+        iters=20,
+        extra_args=[],
+        timeout=300,
+    )
+
+    assert result["status"] == "TIMEOUT"
+    assert [row["triton_ms"] for row in result.get("records", [])] == (
+        ["1"] if has_checkpoint else []
+    )
 
 
 def test_optest_delivery_reports_parent_timeout(tmp_path):

@@ -654,6 +654,48 @@ def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None 
     return results
 
 
+def _write_csv_summary(path, payload, op):
+    """Publish a whole checkpoint even if a later case times out."""
+    rows = []
+    for item in payload:
+        if "op" not in item:
+            continue
+        fs = item.get("flagsparse") or {}
+        pt = item.get("pytorch") or {}
+        err = item.get("scipy_max_abs_error") or {}
+        fs_ms = fs.get("mean_ms")
+        pt_ms = pt.get("mean_ms")
+        row = {
+            "dtype": item.get("dtype", "float32"),
+            "matrix": item.get("matrix", ""),
+            "shape": item.get("op", op or "ascend"),
+            "implementation": item.get("implementation", "triton"),
+            "execution_path": item.get("execution_path", "unknown"),
+            "triton_ms": "" if fs_ms is None else fs_ms,
+            "pytorch_ms": "" if pt_ms is None else pt_ms,
+            "speedup": pt_ms / fs_ms if fs_ms and pt_ms is not None else "",
+            "max_abs_err": "" if err.get("flagsparse") is None else err["flagsparse"],
+            "status": item.get("status", ""),
+            "reason": item.get("reason", ""),
+        }
+        row.update({
+            key: value for key, value in item.items()
+            if key.startswith("cann_") or key in (
+                "baseline_kind", "vendor_name", "speedup_vs_cann", "timed", "prepare_ms",
+            )
+        })
+        rows.append(row)
+    fields = ["dtype", "matrix", "shape", "implementation", "execution_path",
+              "triton_ms", "pytorch_ms", "speedup", "max_abs_err", "status", "reason"]
+    fields += list(dict.fromkeys(key for row in rows for key in row if key not in fields))
+    temp_path = path.with_name(f"{path.name}.tmp")
+    with temp_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    temp_path.replace(path)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--m", type=int, default=4096)
@@ -697,6 +739,8 @@ def main():
             p.error(f"no .mtx files found in {args.input}")
     else:
         p.error(f"--input does not exist: {args.input}")
+    csv_path = Path(args.csv_summary) if args.csv_summary else None
+    checkpoint = args.op == "spmm_coo" and csv_path is not None
     payload = []
     for dtype_name in dtype_names:
         for matrix_path in matrix_paths:
@@ -712,42 +756,11 @@ def main():
                 dtype_payload = [{"dtype": dtype_name, "matrix": str(matrix_path or "synthetic"),
                                   "status": "blocked", "reason": str(exc)}]
             payload.extend(dtype_payload)
-    if args.csv_summary:
-        rows = []
-        for item in payload if isinstance(payload, list) else []:
-            if "op" not in item:
-                continue
-            fs = item.get("flagsparse") or {}
-            pt = item.get("pytorch") or {}
-            err = item.get("scipy_max_abs_error") or {}
-            fs_ms = fs.get("mean_ms")
-            pt_ms = pt.get("mean_ms")
-            row = {
-                "dtype": item.get("dtype", "float32"),
-                "matrix": item.get("matrix", ""),
-                "shape": item.get("op", args.op or "ascend"),
-                # Not necessarily Triton on this backend -- see
-                # ASCEND_OPERATOR_IMPLEMENTATION.  The column name is kept because the
-                # runner's schema matches on it; this field says what actually ran.
-                "implementation": item.get("implementation", "triton"),
-                "execution_path": item.get("execution_path", "unknown"),
-                "triton_ms": "" if fs_ms is None else fs_ms,
-                "pytorch_ms": "" if pt_ms is None else pt_ms,
-                "speedup": "" if fs_ms is None or not fs_ms else (pt_ms / fs_ms if pt_ms is not None else ""),
-                "max_abs_err": "" if err.get("flagsparse") is None else err.get("flagsparse"),
-                "status": item.get("status", ""),
-                "reason": item.get("reason", ""),
-            }
-            row.update({key: value for key, value in item.items()
-                        if key.startswith("cann_") or key in ("baseline_kind", "vendor_name", "speedup_vs_cann", "timed", "prepare_ms")})
-            rows.append(row)
-        with open(args.csv_summary, "w", newline="", encoding="utf-8") as handle:
-            fields = ["dtype", "matrix", "shape", "implementation", "execution_path",
-                      "triton_ms", "pytorch_ms", "speedup", "max_abs_err", "status", "reason"]
-            fields += list(dict.fromkeys(key for row in rows for key in row if key not in fields))
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
+            if checkpoint:
+                _write_csv_summary(csv_path, payload, args.op)
+    if csv_path is not None:
+        if not checkpoint:
+            _write_csv_summary(csv_path, payload, args.op)
         if q4_variants:
             tests_path_added = str(_TESTS) not in sys.path
             if tests_path_added:
@@ -765,6 +778,7 @@ def main():
                 args.warmup,
                 args.iters,
                 variant_names=q4_variants,
+                checkpoint=checkpoint,
             )
     print(json.dumps(payload, indent=2))
 

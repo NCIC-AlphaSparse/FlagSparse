@@ -1185,7 +1185,7 @@ def matrix_paths(inputs):
 
 
 def run_variants(
-    op, inputs, warmup, iters, seed=2026, log=print, variant_names=None
+    op, inputs, warmup, iters, seed=2026, log=print, variant_names=None, *, on_row=None
 ):
     """Generic rows for every q4 variant of ``op`` on every .mtx in ``inputs``."""
     dev = accelerator_device()
@@ -1232,6 +1232,8 @@ def run_variants(
             row["speedup_vs_vendor"] = _ratio(row.get("vendor_ms"), row.get("ours_ms"))
             row["speedup_vs_pytorch"] = _ratio(row.get("pytorch_ms"), row.get("ours_ms"))
             rows.append(row)
+            if on_row is not None:
+                on_row(row)
             log(
                 f"[q4] {row['matrix']} {v.name}: {row['status']} ours={row.get('ours_ms')} "
                 f"vendor={row.get('vendor_name', 'cuSPARSE')} vendor_ms={row.get('cann_ms', row.get('vendor_ms'))} "
@@ -1260,24 +1262,30 @@ def append_to_csv(op, csv_path, rows):
             existing = list(reader)
     for row in translated:
         fields += [k for k in row if k not in fields]
-    with open(csv_path, "w", newline="", encoding="utf-8") as handle:
+    temp_path = f"{csv_path}.tmp"
+    with open(temp_path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(existing)
         for row in translated:
             writer.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in fields})
+    os.replace(temp_path, csv_path)
     return len(translated)
 
 
-def run_and_append(op, inputs, csv_path, warmup, iters, variant_names=None):
+def run_and_append(op, inputs, csv_path, warmup, iters, variant_names=None, *, checkpoint=False):
     """Entry point for the scripts: measure ``op``'s q4 variants, append to ``csv_path``."""
     if not csv_path:
         print("[q4] --q4-variants needs the script's CSV output option; skipped")
         return 0
+    def save_row(row):
+        append_to_csv(op, csv_path, [row])
+
     rows = run_variants(
-        op, inputs, warmup, iters, variant_names=variant_names
+        op, inputs, warmup, iters, variant_names=variant_names,
+        on_row=save_row if checkpoint else None,
     )
-    count = append_to_csv(op, csv_path, rows)
+    count = len(rows) if checkpoint else append_to_csv(op, csv_path, rows)
     failed = sum(1 for r in rows if r.get("status") != "PASS")
     print(f"[q4] appended {count} {op} q4-variant row(s) to {csv_path}; {failed} not PASS")
     return count

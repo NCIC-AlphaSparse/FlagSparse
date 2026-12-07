@@ -2171,9 +2171,9 @@ def _resolve_path(project_root: Path, value: str | None) -> Path | None:
 # Operators whose sweep is run one matrix per subprocess, so a single hung matrix is
 # skippable instead of killing the whole operator's results.
 PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_bell"})
-# On Ascend these two also run one .mtx per subprocess: real matrices differ by
-# orders of magnitude, and one slow input must not erase the rows that finished.
-ASCEND_PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_csr", "sddmm_csr"})
+# On Ascend, real matrices differ by orders of magnitude, and one slow input
+# must not erase the rows that finished.
+ASCEND_PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_coo", "spmm_csr", "sddmm_csr"})
 
 
 def parse_op_benchmark_args(values: list[str]) -> dict[str, list[str]]:
@@ -3383,6 +3383,7 @@ def run_performance(
     result_path = op_dir / "performance_result.json"
     if result_path.exists():
         result_path.unlink()
+    checkpointed = backend == "ascend" and op == "spmm_coo"
     cmd, csv_path = render_performance_command(
         template,
         project_root=project_root,
@@ -3394,6 +3395,8 @@ def run_performance(
         device=script_device,
         extra_args=extra_args,
     )
+    if checkpointed:
+        csv_path.unlink(missing_ok=True)
     returncode, stdout, stderr, duration, timed_out = run_subprocess(
         cmd,
         project_root=project_root,
@@ -3444,12 +3447,16 @@ def run_performance(
             raw_rows, scaled_info = _apply_scaled_baseline(op, csv_path, raw_rows)
             if scaled_info is not None:
                 result["scaled_baseline"] = scaled_info
-            rows, filter_metadata = filter_interrupted_performance_rows(
-                raw_rows,
-                output=output,
-                returncode=returncode,
-                timed_out=timed_out,
-            )
+            if checkpointed and timed_out:
+                # The Ascend COO benchmark writes only completed rows to its checkpoint.
+                rows, filter_metadata = raw_rows, {}
+            else:
+                rows, filter_metadata = filter_interrupted_performance_rows(
+                    raw_rows,
+                    output=output,
+                    returncode=returncode,
+                    timed_out=timed_out,
+                )
             # The probe and the XPU baseline exit 0 whether the kernel ran,
             # was declined or failed to compile: their verdict lives in the CSV
             # rows, so the exit code must not overwrite it with a pass.
@@ -3514,6 +3521,7 @@ def _run_bell_per_matrix(
     matrix_paths = sorted(benchmark_input.glob("*.mtx"))
     if not matrix_paths:
         return _not_configured(op, "performance", "no .mtx files found")
+    checkpointed = op == "spmm_coo" and Path(template[0]).name == "benchmark_ascend.py"
 
     all_rows: list[dict[str, str]] = []
     fieldnames: list[str] = []
@@ -3538,6 +3546,9 @@ def _run_bell_per_matrix(
             device=script_device,
             extra_args=extra_args,
         )
+        if checkpointed:
+            # A timeout can leave the existing CSV untouched on a retry.
+            csv_path.unlink(missing_ok=True)
         commands.append(cmd)
         returncode, stdout, stderr, duration, timed_out = run_subprocess(
             cmd,
@@ -3550,8 +3561,9 @@ def _run_bell_per_matrix(
         stderr_parts.append(f"===== {matrix_path.name} =====\n{stderr}")
         if timed_out:
             timed_out_matrices.append(matrix_path.name)
-            continue
-        if returncode != 0:
+            if not checkpointed or not csv_path.exists():
+                continue
+        elif returncode != 0:
             failed_matrices.append(matrix_path.name)
             continue
         if not csv_path.exists():
@@ -3573,6 +3585,9 @@ def _run_bell_per_matrix(
             )
             writer.writeheader()
             writer.writerows(all_rows)
+    elif checkpointed:
+        csv_path.unlink(missing_ok=True)
+        result_path.unlink(missing_ok=True)
 
     stdout = "\n".join(stdout_parts)
     stderr = "\n".join(stderr_parts)
@@ -3587,6 +3602,8 @@ def _run_bell_per_matrix(
         status = "FAIL"
     elif not csv_path.exists():
         status = "NO_TESTS"
+    elif checkpointed:
+        status = _measured_benchmark_status(all_rows)
     else:
         status = "PASS"
     result: dict[str, object] = {
@@ -3615,10 +3632,14 @@ def _run_bell_per_matrix(
         - len(timed_out_matrices)
         - len(failed_matrices),
     }
+    if checkpointed and timed_out_matrices:
+        result["reason"] = (
+            f"Incomplete sweep: {len(timed_out_matrices)}/{len(matrix_paths)} "
+            f"matrices timed out ({', '.join(timed_out_matrices)})"
+        )
     if csv_path.exists():
-        # Each timed-out matrix ran in its own process, so rows from completed
-        # matrices are already independent and must not be filtered by the
-        # aggregate stdout's last matrix name.
+        # Isolated subprocesses and atomic checkpoints make the retained rows
+        # independent of the aggregate stdout's last matrix name.
         all_rows, scaled_info = _apply_scaled_baseline(op, csv_path, all_rows)
         if scaled_info is not None:
             result["scaled_baseline"] = scaled_info
@@ -3627,7 +3648,10 @@ def _run_bell_per_matrix(
             "excluded_row_count": 0,
             "excluded_matrix_keys": [],
         }
-        write_benchmark_json_from_csv(op, csv_path, result_path, rows=rows)
+        json_status = status.lower() if checkpointed and status != "PASS" else "passed"
+        write_benchmark_json_from_csv(
+            op, csv_path, result_path, rows=rows, status=json_status
+        )
         result.update(summarize_performance_csv(csv_path, rows=rows, **filter_metadata))
         parsed = parse_performance_json(op, result_path)
         result.update(parsed)
