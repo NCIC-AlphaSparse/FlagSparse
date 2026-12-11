@@ -282,9 +282,12 @@ python run_flagsparse_pytest.py --phase accuracy --mode quick --gpus 0 \
   起手前先 `mthreads-gmi` 确认卡数和占用。
 * **总时长 ≈ 各算子组耗时之和**，按第 6 节的逐组耗时估，别按单个算子估。
 
-**性能想要加速比，走 `run_flagsparse_split_delivery.py`**：Python 侧 MUSA 没有厂商稀疏库
-（第 3 节），`--phase performance` 的分母恒为空；C API 侧有 muSPARSE 基线，这个 runner 精度取
-pytest、性能取 C API，合成一份 `summary_split.json`。见 `modified/MUSA.md` 第 12 节。
+MUSA 的 Python benchmark 没有厂商稀疏库（第 3 节），单独运行
+`run_flagsparse_pytest.py --phase performance` 时没有本机加速比。传统交付入口
+`run_flagsparse_split_delivery.py` 和 `tools.run_optest --delivery` 现在都接入 C API/CTest
+的 muSPARSE 基线。split runner 输出 `summary_split.json`，optest 将 C API 结果合并进
+`summary.json`。两者都按 C API 实测优先、Python 结果补未测变体的顺序合并。C API 从目录
+读取矩阵，因此 `--benchmark-input` 传包含 `.mtx` 文件的目录。
 
 单个算子脚本也可以直接跑：
 

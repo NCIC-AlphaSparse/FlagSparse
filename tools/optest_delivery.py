@@ -1,12 +1,18 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Schedule delivery parents with optest and report their individual variants."""
+"""Schedule delivery parents with optest and report their individual variants.
+
+MUSA keeps optest's accuracy and Python fallback measurements, then overlays
+the existing C API/muSPARSE delivery results using the split runner's baseline
+priority.
+"""
 
 import json
 import os
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from run_flagsparse_pytest import (
@@ -38,7 +44,9 @@ def _read_parent_results(output_dir, parents, delivery_dir):
         yield {"operator": op, "accuracy": accuracy, "performance": performance}
 
 
-def _write_delivery_summary(optest, variants, delivery_dir):
+def _write_delivery_summary(
+    optest, variants, delivery_dir, *, validate_performance=True
+):
     output_dir = optest.CFG.output_dir
     summary_path = output_dir / "summary.json"
     parent_summary = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -99,14 +107,17 @@ def _write_delivery_summary(optest, variants, delivery_dir):
             for dtype in performance["data"].values()
             for case in dtype["details"].values()
         )
-        if (
+        accuracy_failed = (
             accuracy["status"] != "Passed"
             or not accuracy["passed"]
             or accuracy["exit_code"]
-            or performance["status"] != "Passed"
+        )
+        performance_failed = validate_performance and (
+            performance["status"] != "Passed"
             or performance["exit_code"]
             or not measured
-        ):
+        )
+        if accuracy_failed or performance_failed:
             failed.append(op)
     if failed:
         print(
@@ -114,6 +125,163 @@ def _write_delivery_summary(optest, variants, delivery_dir):
             flush=True,
         )
     return int(bool(failed))
+
+
+def _mthreads_capi_performance(optest, output_dir, benchmark_input):
+    """Replace MUSA's Python speedups with the split runner's C API results."""
+    from run_flagsparse_split_delivery import (
+        configure_and_build_capi,
+        merge_summaries,
+        run_capi_benchmark,
+    )
+
+    root = Path(optest.ROOT)
+    output_dir = Path(output_dir).resolve()
+    benchmark_input = root / (benchmark_input or "tests/data")
+    benchmark_dir = output_dir / "capi_performance"
+    baseline = json.loads(
+        os.environ.get("FLAGSPARSE_OPTEST_SCALED_BASELINE", "null")
+    )
+    args = SimpleNamespace(
+        backend="mthreads",
+        capi_build_dir="capi/build",
+        skip_capi_build=False,
+        musa_home=os.environ.get("MUSA_HOME"),
+        # The established MUSA delivery profile gives each CTest family up to
+        # 3600 seconds. Optest's default subprocess timeout is shorter.
+        timeout=max(3600, int(optest.CFG.timeout)),
+        benchmark_input=str(benchmark_input),
+        gpus=str(optest.OPTS.gpus),
+        strict=False,
+    )
+
+    print(
+        "[optest/mthreads] building the C API and measuring delivery variants "
+        "against muSPARSE",
+        flush=True,
+    )
+    try:
+        build_status = configure_and_build_capi(args)
+    except SystemExit as exc:
+        build_status = exc.code if isinstance(exc.code, int) else 1
+    if build_status:
+        _mark_capi_performance_error(
+            optest,
+            output_dir,
+            f"C API configure/build exited {build_status}",
+            build_status,
+        )
+        return build_status
+
+    try:
+        performance_status = run_capi_benchmark(
+            args,
+            benchmark_dir,
+            variant_ids=[variant["id"] for variant in optest.CFG.delivery_variants],
+        )
+    except SystemExit as exc:
+        performance_status = exc.code if isinstance(exc.code, int) else 1
+    capi_summary = benchmark_dir / "summary.json"
+    python_summary = output_dir / "summary.json"
+    if not capi_summary.is_file():
+        print(
+            f"[optest/mthreads] C API summary was not produced at {capi_summary}",
+            flush=True,
+        )
+        _mark_capi_performance_error(
+            optest,
+            output_dir,
+            "C API benchmark did not produce a summary",
+            performance_status or 1,
+        )
+        return performance_status or 1
+
+    # Optest's HTML generator reads the environment fields directly under env.
+    summary = json.loads(python_summary.read_text(encoding="utf-8"))
+    with TemporaryDirectory(prefix="flagsparse-mthreads-merge-", dir=output_dir) as temp:
+        merged_path = Path(temp) / "summary.json"
+        merge_summaries(
+            python_summary,
+            capi_summary,
+            merged_path,
+            h800_reference=(baseline or {}).get("reference"),
+            h800_card=(baseline or {}).get("card"),
+            publish_reports=False,
+        )
+        merged = json.loads(merged_path.read_text(encoding="utf-8"))
+
+    results = merged["result"]
+    summary["result"] = results
+    summary["sources"] = merged["sources"]
+    summary["capi_performance_env"] = merged["env"]["capi_performance"]
+    for entry in results.values():
+        for performance_key in ("performance", "capi_performance"):
+            performance = entry.get(performance_key)
+            if not isinstance(performance, dict):
+                continue
+            source = performance.get("source", "capi")
+            data_file = performance.get("data_file")
+            if data_file and source == "capi":
+                performance["data_file"] = str(Path("capi_performance") / data_file)
+    summary["total_ops"] = len(results)
+    summary["accuracy_counts"] = optest.count_op_statuses(results, "accuracy")
+    summary["performance_counts"] = optest.count_op_statuses(results, "performance")
+    if baseline:
+        summary["scaled_baseline"] = baseline
+    temporary = python_summary.with_suffix(".tmp")
+    temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    temporary.replace(python_summary)
+
+    incomplete = []
+    for variant_id, entry in results.items():
+        accuracy = entry.get("accuracy") or {}
+        performance = entry.get("performance") or {}
+        data = performance.get("data") or {}
+        measured = any(
+            isinstance(case, dict)
+            and isinstance(case.get("gems"), (int, float))
+            and case["gems"] > 0
+            for dtype in data.values()
+            for case in (dtype.get("details") or {}).values()
+        )
+        if (
+            accuracy.get("status") != "Passed"
+            or not accuracy.get("passed")
+            or accuracy.get("exit_code")
+            or performance.get("status") not in {"Passed", "NoBaseline"}
+            or performance.get("exit_code")
+            or not measured
+        ):
+            incomplete.append(variant_id)
+    if incomplete:
+        print(
+            f"[optest/mthreads] incomplete delivery variants ({len(incomplete)}): "
+            + ", ".join(incomplete),
+            flush=True,
+        )
+    return performance_status or int(bool(incomplete))
+
+
+def _mark_capi_performance_error(optest, output_dir, reason, exit_code):
+    """Keep the report explicit when C API performance could not be collected."""
+    summary_path = Path(output_dir) / "summary.json"
+    if not summary_path.is_file():
+        return
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    for entry in (summary.get("result") or {}).values():
+        entry["python_performance"] = entry.get("performance", {})
+        entry["performance"] = {
+            "status": "Error",
+            "exit_code": exit_code,
+            "duration": 0,
+            "data": {},
+            "reason": reason,
+        }
+    results = summary.get("result") or {}
+    summary["performance_counts"] = optest.count_op_statuses(results, "performance")
+    temporary = summary_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    temporary.replace(summary_path)
 
 
 def _ascend_accuracy_adapter(optest):
@@ -241,6 +409,7 @@ def run_delivery(optest, benchmark_input):
                 FLAGSPARSE_OPTEST_DELIVERY_DIR=str(delivery_dir),
                 FLAGSPARSE_OPTEST_BENCHMARK_INPUT=str(input_path),
             )
+            optest.CFG.delivery_variants = list(selected)
             if (
                 ascend
                 and input_path.is_dir()
@@ -253,6 +422,7 @@ def run_delivery(optest, benchmark_input):
             return parents
 
         ascend = os.environ.get("FLAGSPARSE_BACKEND") == "ascend"
+        mthreads = os.environ.get("FLAGSPARSE_BACKEND") == "mthreads"
         with (
             patch.dict(os.environ),
             patch.object(optest, "get_ops_to_test", select_parent_ops),
@@ -262,4 +432,17 @@ def run_delivery(optest, benchmark_input):
             status = optest.main()
         if status:
             return status
-        return _write_delivery_summary(optest, selected, delivery_dir)
+        summary_status = _write_delivery_summary(
+            optest,
+            selected,
+            delivery_dir,
+            validate_performance=not mthreads,
+        )
+        if mthreads:
+            # C API performance is authoritative on MUSA. The Python benchmark
+            # output remains available as a fallback for variants the C API
+            # cannot measure, matching run_flagsparse_split_delivery.py.
+            return _mthreads_capi_performance(
+                optest, optest.CFG.output_dir, benchmark_input
+            )
+        return summary_status
