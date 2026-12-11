@@ -7,15 +7,16 @@
 
 ## optest 验证
 
-S5000 的 optest 真机验证待完成。按 [公共步骤](README.md#flagos-optest-验证)安装后，确认 `flagos-gpu-check` 返回 `mthreads`，`torch_musa` 可用，FlagSparse 识别出的设备类型为 `musa`。
+MUSA 的 optest 精度由 pytest 运行，性能由 C API/CTest 运行并对照 muSPARSE。C API 没有测量或没有本机基线的变体，按 split runner 的规则回退到 Python benchmark，再由 `--h800-reference` 补充可比基线。
 
 ```bash
-FLAGSPARSE_BACKEND=mthreads python -m tools.run_optest --delivery --gpus 0 --quick \
-  --ops gather_f32_int,spmv_csr_f32_int_non --benchmark-input tests/data/wave.mtx \
+MUSA_VISIBLE_DEVICES=0 FLAGSPARSE_BACKEND=mthreads MUSA_HOME=/usr/local/musa \
+python -m tools.run_optest --delivery --gpus 0 --quick \
+  --ops gather_f32_int,spmv_csr_f32_int_non --benchmark-input tests/data \
   --dump-output --output-dir pytest_results_optest_mthreads
 ```
 
-确认两个变体都有精度结果和有效的本机时延。缺少 Python 侧可用的稀疏基线时，记录报告里的基线状态。muSPARSE 对照仍按下文 C API 交付命令验证。
+C API 从目录读取 `.mtx` 文件。只验证 `wave.mtx` 时，`--benchmark-input` 传一个只含该矩阵的目录。全量复测时省略 `--ops` 和 `--quick`，并传入 `--benchmark-input tests/data --h800-reference`。MUSA optest 会构建 C API，在 `capi_performance/` 保存 muSPARSE 原始结果，合并后的 105 项报告仍写入 `summary.json`。`--gpus` 为 pytest 选择卡，C API 使用列表中的第一张卡。没有可用 `MUSA_HOME` 或 muSPARSE 时，先按本文件第 2 节准备 SDK。
 
 ## 2026-11-04：H800 参照扩到 105 变体，重跑补 17 个 NoBaseline；3 条 Python 慢路径待上卡排查
 

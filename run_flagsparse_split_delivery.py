@@ -203,7 +203,7 @@ def configure_and_build_capi(args: argparse.Namespace) -> int:
     return run(["cmake", "--build", str(PROJECT_ROOT / args.capi_build_dir), "-j"], check=True)
 
 
-def delivery_ctest_regex() -> tuple[str, list[str]]:
+def delivery_ctest_regex(variant_ids=None) -> tuple[str, list[str]]:
     """The `ctest -R` pattern for the benchmark binaries that carry delivery
     variants, and the families it names.
 
@@ -227,6 +227,19 @@ def delivery_ctest_regex() -> tuple[str, list[str]]:
         (CAPI_SRC_DIR / "conf" / "operators.yaml").read_text(encoding="utf-8")
     )
     families = gen_variants.benchmark_families(manifest, "delivery")
+    if variant_ids is not None:
+        selected = set(variant_ids)
+        registered = {v["id"]: v for v in load_delivery_variants()}
+        unknown = selected - registered.keys()
+        if unknown:
+            raise SystemExit(
+                "unknown delivery variant ids: " + ", ".join(sorted(unknown))
+            )
+        selected_ops = {
+            registered[variant_id]["operator"].split("_", 1)[0]
+            for variant_id in selected
+        }
+        families = sorted(set(families) & selected_ops)
     if not families:
         raise SystemExit(
             "capi/conf/operators.yaml marks no operator `reporting: delivery`"
@@ -234,7 +247,9 @@ def delivery_ctest_regex() -> tuple[str, list[str]]:
     return r"^benchmark\.(" + "|".join(families) + r")$", families
 
 
-def run_capi_benchmark(args: argparse.Namespace, bench_out: Path) -> int:
+def run_capi_benchmark(
+    args: argparse.Namespace, bench_out: Path, *, variant_ids=None
+) -> int:
     """Delivery-variant performance via `ctest -R benchmark.<family>`, vendor baseline
     (muSPARSE on MUSA -- capi/ctest/baseline/<backend>/baseline.cpp), then
     project onto the delivery list the same way capi/docs/MUSA.md's own
@@ -260,10 +275,13 @@ def run_capi_benchmark(args: argparse.Namespace, bench_out: Path) -> int:
     # Only the entries tagged with a delivery variant id run, each in the exact
     # configuration its id names; the ordinary per-dtype sweep rows would measure
     # the same kernels a second time under the benchmark's default layout/op.
-    env["FLAGSPARSE_BENCH_VARIANTS"] = ",".join(
-        variant["id"] for variant in load_delivery_variants()
+    selected_variants = (
+        [variant["id"] for variant in load_delivery_variants()]
+        if variant_ids is None
+        else list(dict.fromkeys(variant_ids))
     )
-    pattern, families = delivery_ctest_regex()
+    env["FLAGSPARSE_BENCH_VARIANTS"] = ",".join(selected_variants)
+    pattern, families = delivery_ctest_regex(selected_variants)
     print(f"ctest: running the delivery benchmark families {families}", flush=True)
     rc = run(
         ["ctest", "--test-dir", str(PROJECT_ROOT / args.capi_build_dir),
@@ -272,16 +290,35 @@ def run_capi_benchmark(args: argparse.Namespace, bench_out: Path) -> int:
     )
     run([sys.executable, str(CAPI_SRC_DIR / "tools" / "write_summary.py"),
          "--bench-dir", str(bench_out), "--out", str(bench_out)])
-    check_manifest_cmd = [
-        sys.executable, str(CAPI_SRC_DIR / "tools" / "check_manifest.py"),
-        "--bench-dir", str(bench_out),
-        # Only the delivery families were launched (delivery_ctest_regex), so the
-        # retained variants of the others have no rows by design.
-        "--scope", "delivery",
-    ]
-    if args.strict:
-        check_manifest_cmd.append("--strict")
-    run(check_manifest_cmd)
+    all_variants = {variant["id"] for variant in load_delivery_variants()}
+    if set(selected_variants) == all_variants:
+        check_manifest_cmd = [
+            sys.executable, str(CAPI_SRC_DIR / "tools" / "check_manifest.py"),
+            "--bench-dir", str(bench_out),
+            # Only the delivery families were launched (delivery_ctest_regex), so the
+            # retained variants of the others have no rows by design.
+            "--scope", "delivery",
+        ]
+        if args.strict:
+            check_manifest_cmd.append("--strict")
+        run(check_manifest_cmd)
+    else:
+        log(
+            f"selected {len(selected_variants)} delivery variants; "
+            "full-manifest coverage check skipped"
+        )
+        summary_path = bench_out / "summary.json"
+        if summary_path.is_file():
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            result = summary.get("result") or {}
+            summary["result"] = {
+                variant_id: result[variant_id]
+                for variant_id in selected_variants
+                if variant_id in result
+            }
+            summary_path.write_text(
+                json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
     # Only ours to remove when the filter actually built it; otherwise matrix_dir
     # is the caller's own corpus directory.
     if note is None:
@@ -407,6 +444,7 @@ def merge_summaries(
     *,
     h800_reference: str | None = None,
     h800_card: str | None = None,
+    publish_reports: bool = True,
 ) -> None:
     """One summary.json: accuracy from the pytest run, performance from the
     C API run.
@@ -419,6 +457,8 @@ def merge_summaries(
     not the delivery accuracy result. Both files share one schema
     (capi/tools/write_summary.py's docstring: "the SAME schema FlagSparse's
     Python runner emits"), so the merge is a shallow per-variant overlay.
+
+    Set publish_reports=False when the caller publishes its own report format.
     """
     if not py_summary_path.exists():
         log(f"no {py_summary_path}; skipping merge (pytest accuracy phase produced nothing)")
@@ -471,7 +511,8 @@ def merge_summaries(
         "sources": {"accuracy": str(py_summary_path), "performance": str(capi_summary_path)},
     }
     out_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-    _publish_merged_reports(merged, py_summary_path)
+    if publish_reports:
+        _publish_merged_reports(merged, py_summary_path)
 
     total = len(merged_result)
     acc_pass = sum(1 for e in merged_result.values() if e.get("accuracy", {}).get("status") == "Passed")

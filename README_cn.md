@@ -313,6 +313,8 @@ flagos-psum-html pytest_results_optest_delivery -o pytest_results_optest_deliver
 
 默认性能输入是 `tests/data` 中清单指定的 10 个矩阵。可传 `--benchmark-input tests/data/wave.mtx` 做单矩阵验证，或用 `--ops spmv_csr_f32_int_non,spmv_csr_f32_int_trans` 选择具体交付变体。任何所选变体的精度失败、性能失败或测量缺失都会让命令返回非零状态。[GitHub Actions optest 工作流](.github/workflows/optest.yml)可手动触发全部交付测试，并上传 JSON、日志和 HTML 报告。
 
+MUSA 使用同一 optest 入口，性能优先取 C API/CTest 的 muSPARSE 基线。C API 未测量或没有可用基线的变体按 split runner 规则回退到 Python benchmark。MUSA 的 `--benchmark-input` 请传包含 `.mtx` 的目录，例如 `tests/data`。全量 MUSA 交付可加 `--h800-reference`，为没有 muSPARSE 基线的测量补充 H800 折算基线。
+
 在项目根目录执行，或先 `cd tests` 再运行脚本（.mtx 目录可用 `../matrix` 等相对路径）。
 
 **算子测试 runner** - 按 YAML 算子清单逐算子运行精度/性能测试：
