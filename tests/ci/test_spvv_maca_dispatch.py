@@ -70,7 +70,9 @@ def test_backend_and_dtype_scope(monkeypatch, maca, dtype, out_dtype, op):
         assert calls == ["generic"]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64, torch.float16, torch.int8])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.complex64, torch.float16, torch.int8]
+)
 @pytest.mark.parametrize("nnz", [4096, 4097, 65536, 65537])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_size_and_determinism_gate(monkeypatch, dtype, nnz, deterministic):

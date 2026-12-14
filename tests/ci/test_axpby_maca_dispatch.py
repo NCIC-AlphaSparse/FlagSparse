@@ -12,7 +12,10 @@ maca_vector = importlib.import_module("flagsparse.sparse_operations._vector_maca
 
 
 @pytest.mark.parametrize("maca", [False, True])
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128, torch.float32, torch.float16, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.complex64, torch.complex128, torch.float32, torch.float16, torch.float64],
+)
 @pytest.mark.parametrize("overlap", [False, True])
 def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype, overlap):
     monkeypatch.setattr(vector, "_is_maca_runtime", lambda: maca)
@@ -40,9 +43,7 @@ def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype, overlap):
     monkeypatch.setattr(
         maca_vector, "axpby_complex", lambda *args: calls.append("maca")
     )
-    monkeypatch.setattr(
-        maca_vector, "axpby_real", lambda *args: calls.append("real")
-    )
+    monkeypatch.setattr(maca_vector, "axpby_real", lambda *args: calls.append("real"))
     y = torch.ones(7, dtype=dtype)
     assert (
         vector.flagsparse_axpby(
@@ -55,7 +56,11 @@ def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype, overlap):
         )
         is y
     )
-    if maca and not overlap and dtype in (torch.float16, torch.float32, torch.complex64):
+    if (
+        maca
+        and not overlap
+        and dtype in (torch.float16, torch.float32, torch.complex64)
+    ):
         assert calls == ["maca" if dtype == torch.complex64 else "real"]
     else:
         assert calls == ["generic", "generic"]
