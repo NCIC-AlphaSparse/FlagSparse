@@ -16,8 +16,9 @@
 
 from types import SimpleNamespace
 
-import flagsparse
 import pytest
+
+import flagsparse
 
 EXPECTED_TOP_LEVEL = {
     "flagsparse_gather",

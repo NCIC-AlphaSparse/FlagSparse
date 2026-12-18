@@ -65,8 +65,8 @@ def test_benchmark_pytest_json_record_plugin_exists():
 
 
 def test_core_benchmark_covers_only_delivery_parents(monkeypatch):
-    from benchmark import test_sparse_perf as benchmark
     import run_flagsparse_pytest as runner
+    from benchmark import test_sparse_perf as benchmark
     from tools.delivery_variants import load_delivery_variants
 
     variants = load_delivery_variants()
