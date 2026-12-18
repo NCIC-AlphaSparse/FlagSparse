@@ -164,6 +164,111 @@ ops:
     stages:
       - alpha: "1.0"
 
+  - id: spmm_csr
+    description: |
+      Computes sparse matrix-dense matrix multiplication for a CSR matrix.
+    for:
+      - flagsparse_spmm_csr
+      - flagsparse_spmm_csr_run
+      - prepare_spmm_csr_route
+    labels:
+      - flagsparse
+      - sparse
+      - csr
+      - triton
+      - public-api
+    kind:
+      - SparseLinearAlg
+    stages:
+      - beta: "1.0"
+
+  - id: spmm_coo
+    description: |
+      Computes sparse matrix-dense matrix multiplication for a COO matrix.
+    for:
+      - flagsparse_spmm_coo
+    labels:
+      - flagsparse
+      - sparse
+      - coo
+      - triton
+      - public-api
+    kind:
+      - SparseLinearAlg
+    stages:
+      - beta: "1.0"
+
+  - id: spmm_csc
+    description: |
+      Computes sparse matrix-dense matrix multiplication for a CSC matrix.
+    for:
+      - flagsparse_spmm_csc
+      - flagsparse_spmm_csc_run
+      - prepare_spmm_csc_route
+    labels:
+      - flagsparse
+      - sparse
+      - csc
+      - triton
+      - public-api
+    kind:
+      - SparseLinearAlg
+    stages:
+      - beta: "1.0"
+
+  - id: spgemm_csr
+    description: |
+      Computes sparse matrix-sparse matrix multiplication for CSR inputs.
+    for:
+      - flagsparse_spgemm_csr
+      - prepare_spgemm_csr
+    labels:
+      - flagsparse
+      - sparse
+      - csr
+      - triton
+      - public-api
+    kind:
+      - SparseLinearAlg
+    stages:
+      - beta: "1.0"
+
+  - id: geam_csr
+    description: |
+      Computes C = alpha * A + beta * B for two CSR matrices (cusparse<t>csrgeam2).
+    for:
+      - flagsparse_geam_csr
+    labels:
+      - flagsparse
+      - sparse
+      - csr
+      - triton
+      - public-api
+    kind:
+      - SparseLinearAlg
+    stages:
+      - alpha: "1.0"
+
+  - id: sddmm_csr
+    description: |
+      Computes sampled dense-dense matrix multiplication on a CSR sparsity pattern.
+    for:
+      - flagsparse_sddmm_csr
+      - prepare_sddmm_csr
+    labels:
+      - flagsparse
+      - sparse
+      - csr
+      - triton
+      - public-api
+    kind:
+      - SparseLinearAlg
+    stages:
+      - beta: "1.0"
+
+# Metadata for APIs outside the delivery registry, retained for explicit local tests.
+# FlagOS optest selects operators from the active 'ops' list above.
+manual_ops:
   - id: spmv_bsr
     description: |
       Computes sparse matrix-vector multiplication for a BSR matrix.
@@ -192,40 +297,6 @@ ops:
       - sparse
       - coo
       - csr
-      - triton
-      - public-api
-    kind:
-      - SparseLinearAlg
-    stages:
-      - beta: "1.0"
-
-  - id: spmm_csr
-    description: |
-      Computes sparse matrix-dense matrix multiplication for a CSR matrix.
-    for:
-      - flagsparse_spmm_csr
-      - flagsparse_spmm_csr_run
-      - prepare_spmm_csr_route
-    labels:
-      - flagsparse
-      - sparse
-      - csr
-      - triton
-      - public-api
-    kind:
-      - SparseLinearAlg
-    stages:
-      - beta: "1.0"
-
-  - id: spmm_coo
-    description: |
-      Computes sparse matrix-dense matrix multiplication for a COO matrix.
-    for:
-      - flagsparse_spmm_coo
-    labels:
-      - flagsparse
-      - sparse
-      - coo
       - triton
       - public-api
     kind:
@@ -262,24 +333,6 @@ ops:
       - flagsparse
       - sparse
       - bell
-      - triton
-      - public-api
-    kind:
-      - SparseLinearAlg
-    stages:
-      - beta: "1.0"
-
-  - id: spmm_csc
-    description: |
-      Computes sparse matrix-dense matrix multiplication for a CSC matrix.
-    for:
-      - flagsparse_spmm_csc
-      - flagsparse_spmm_csc_run
-      - prepare_spmm_csc_route
-    labels:
-      - flagsparse
-      - sparse
-      - csc
       - triton
       - public-api
     kind:
@@ -361,56 +414,6 @@ ops:
       - csr
       - triton
       - alpha-sparse
-      - public-api
-    kind:
-      - SparseLinearAlg
-    stages:
-      - beta: "1.0"
-
-  - id: spgemm_csr
-    description: |
-      Computes sparse matrix-sparse matrix multiplication for CSR inputs.
-    for:
-      - flagsparse_spgemm_csr
-      - prepare_spgemm_csr
-    labels:
-      - flagsparse
-      - sparse
-      - csr
-      - triton
-      - public-api
-    kind:
-      - SparseLinearAlg
-    stages:
-      - beta: "1.0"
-
-  - id: geam_csr
-    description: |
-      Computes C = alpha * A + beta * B for two CSR matrices (cusparse<t>csrgeam2).
-    for:
-      - flagsparse_geam_csr
-    labels:
-      - flagsparse
-      - sparse
-      - csr
-      - triton
-      - public-api
-    kind:
-      - SparseLinearAlg
-    stages:
-      - alpha: "1.0"
-
-  - id: sddmm_csr
-    description: |
-      Computes sampled dense-dense matrix multiplication on a CSR sparsity pattern.
-    for:
-      - flagsparse_sddmm_csr
-      - prepare_sddmm_csr
-    labels:
-      - flagsparse
-      - sparse
-      - csr
-      - triton
       - public-api
     kind:
       - SparseLinearAlg

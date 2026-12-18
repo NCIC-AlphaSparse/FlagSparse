@@ -1235,13 +1235,17 @@ def _flag_gems_env_info(env_info: dict[str, object]) -> dict[str, object]:
     }
 
 
-def load_operator_catalog(path: Path) -> list[dict[str, object]]:
+def load_operator_catalog(
+    path: Path, *, include_manual: bool = False
+) -> list[dict[str, object]]:
     text = path.read_text(encoding="utf-8")
     if yaml is None:
-        return _parse_operator_catalog_fallback(text)
+        return _parse_operator_catalog_fallback(text, include_manual=include_manual)
     data = yaml.safe_load(text) or {}
     ops = data.get("ops")
     if isinstance(ops, list):
+        if include_manual and isinstance(data.get("manual_ops"), list):
+            ops = [*ops, *data["manual_ops"]]
         return [op for op in ops if isinstance(op, dict) and op.get("id")]
 
     # The C API owns the delivery manifest (capi/conf/operators.yaml). Its schema
@@ -1263,11 +1267,27 @@ def load_operator_catalog(path: Path) -> list[dict[str, object]]:
     raise ValueError(f"{path} must contain a top-level 'ops' or 'operators' list")
 
 
-def _parse_operator_catalog_fallback(text: str) -> list[dict[str, object]]:
+def _parse_operator_catalog_fallback(
+    text: str, *, include_manual: bool = False
+) -> list[dict[str, object]]:
     catalog: list[dict[str, object]] = []
     current: dict[str, object] | None = None
     in_stages = False
+    sections = {"ops", "operators"}
+    if include_manual:
+        sections.add("manual_ops")
+    active = False
     for line in text.splitlines():
+        section = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):", line)
+        if section:
+            if current is not None:
+                catalog.append(current)
+                current = None
+            active = section.group(1) in sections
+            in_stages = False
+            continue
+        if not active:
+            continue
         match = re.match(r"^  - id:\s*([A-Za-z0-9_]+)\s*$", line)
         if match:
             if current is not None:
@@ -1386,7 +1406,7 @@ def read_operator_metadata(
     if not yaml_path.is_absolute():
         yaml_path = project_root / yaml_path
     metadata: dict[str, dict[str, object]] = {}
-    for item in load_operator_catalog(yaml_path):
+    for item in load_operator_catalog(yaml_path, include_manual=True):
         op_id = str(item["id"]).strip()
         labels = item.get("labels")
         metadata[op_id] = {

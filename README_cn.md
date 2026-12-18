@@ -303,6 +303,16 @@ python -m tools.run_optest --gpus 0 --quick \
 
 `--gpus` 使用 `flagos-gpu-check` 返回的设备编号。上面的命令用于三个父算子的冒烟测试。
 
+中央 CI 使用标准 pytest 性能入口。普通模式按 `conf/operators.yaml` 的 105 项交付清单注册 15 个父算子，可直接按算子 ID 和 marker 验证：
+
+```bash
+pytest benchmark/ -m scatter --level core --record json --output benchmark_scatter.json
+```
+
+当前 15 个交付父算子配置了 core 性能用例，复用各后端已有的真实计时与厂商或同设备 PyTorch 基线。Gather、Scatter 等采用合成输入，CSR SpMV/SpMM 保留 `wave.mtx`，其他矩阵算子使用小规模可复现输入。完整交付变体由 Delivery 模式运行。缺少有效本机性能基线时记录 skip。`conf/operators.yaml` 的 `ops` 仅登记交付父算子，其他 API 的元数据保存在 `manual_ops`，供本地显式测试使用。
+
+FlagSparse 提供官方 optest 所需的 `vendor_name` 和 `device` 运行时属性。官方 CLI 还依赖 optest 自身的库识别名单。使用尚未登记 `flagsparse` 的 optest 版本时，可通过上述 `tools.run_optest` 入口完成库注册并运行普通性能测试。
+
 **105 项交付测试**直接读取 `conf/operators.yaml` 的 `delivery_variants`。每个父算子执行一次精度和性能测试，`summary.json` 按完整变体 ID 出结果，`parent_summary.json` 和父算子目录保留原始结果及日志。
 
 ```bash
@@ -326,7 +336,7 @@ python run_flagsparse_performance.py --ops spmv_csr,spmm_csr --benchmark-input m
 python run_flagsparse_pytest.py --phase both --mode quick --gpus 0,1 --benchmark-input matrix --results-dir pytest_results
 ```
 
-默认情况下，`run_flagsparse_accuracy.py` 和 `run_flagsparse_performance.py` 从 `conf/operators.yaml` 读取算子 id，可用 `--stages` 过滤，并按 `--gpus` 把算子分配到不同 GPU。需要一个命令同时跑两个阶段时，仍可使用 `run_flagsparse_pytest.py --phase both`。`--ops` 和 `--op-list` 会覆盖 YAML 选择。默认全量测试会排除手工测试项 `alpha_spmm_alg1` 和 `spmv_coo_tocsr`；需要运行时用 `--ops` 或 `--op-list` 显式指定。`spsv_descriptor_api`、`sparse_format_constructors` 这类辅助接口不是算子测试项。
+默认情况下，`run_flagsparse_accuracy.py` 和 `run_flagsparse_performance.py` 从 `conf/operators.yaml` 的 `ops` 读取 15 个交付父算子 id，可用 `--stages` 过滤，并按 `--gpus` 把算子分配到不同 GPU。需要一个命令同时跑两个阶段时，仍可使用 `run_flagsparse_pytest.py --phase both`。`--ops` 和 `--op-list` 会覆盖 YAML 选择。需要测试 `manual_ops` 中已有独立测试命令的算子（例如 `alpha_spmm_alg1`、`spmm_bell`、`spmv_coo_tocsr`）时，显式指定即可。
 
 精度阶段会启动 `pytest tests/pytest -m <operator marker> --mode quick|normal --record json --output <op>/accuracy_result.json`，使用合成 CUDA 数据。性能阶段会按算子启动对应的 `tests/test_*.py` benchmark 命令；依赖 MatrixMarket 矩阵的命令接收 `--benchmark-input`（默认 `tests/data`，本地矩阵目录可传 `matrix`），CSV 输出也会规范化成 FlagGems 风格的 `<op>/performance_result.json`。结果默认写入 `pytest_results_<timestamp>/`，也可通过 `--results-dir` 指定。每个算子目录在对应阶段运行后包含 `accuracy_stdout.log`、`accuracy_stderr.log`、`accuracy_result.json`、`accuracy_detail.json`、`performance_stdout.log`、`performance_stderr.log`、`performance.csv`、`performance_result.json` 和 `performance_detail.json`。根目录 `summary.json` 使用 FlagGems 的 `timestamp` / `env` / `result` 结构。GPU id、命令、日志、totals、pytest case 明细和规范化 benchmark 记录等 FlagSparse 扩展字段保存在 `summary_flat.json` 和各算子的 `*_detail.json` 中。`summary.csv` 和可选 `summary.xlsx` 用于表格查看，并会自动生成可在浏览器查看的 `result.html`。自动生成的 `result.html` 使用 `summary_flat.json` 渲染；`summary.json` 保持为面向外部工具的精简 FlagGems 兼容汇总。
 

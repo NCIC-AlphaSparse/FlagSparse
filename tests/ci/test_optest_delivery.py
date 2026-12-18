@@ -339,6 +339,25 @@ def optest_runtime(monkeypatch):
         _accel_module=lambda: SimpleNamespace(is_available=lambda: True),
     )
     monkeypatch.setitem(sys.modules, operations.__name__, operations)
+    monkeypatch.setitem(
+        sys.modules, operations.__name__ + "._common", operations._common
+    )
+
+
+def test_core_benchmark_skips_the_runtime_fallback(
+    tmp_path, monkeypatch, optest_runtime
+):
+    from benchmark import test_sparse_perf as benchmark
+    from flagsparse.sparse_operations import _common as runtime
+
+    monkeypatch.setattr(benchmark, "DELIVERY_DIR", None)
+    monkeypatch.setattr(
+        runtime, "_accel_fallback_reason", lambda: "vendor runtime unavailable"
+    )
+    with pytest.raises(pytest.skip.Exception, match="vendor runtime unavailable"):
+        benchmark.test_core_performance(
+            "scatter", tmp_path, lambda details: None, monkeypatch
+        )
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -14,7 +14,10 @@
 
 """CPU-only checks for the public package surface."""
 
+from types import SimpleNamespace
+
 import flagsparse
+import pytest
 
 EXPECTED_TOP_LEVEL = {
     "flagsparse_gather",
@@ -55,3 +58,75 @@ def test_public_surface_exposes_core_entry_points():
     exported = set(dir(flagsparse))
     assert EXPECTED_TOP_LEVEL <= exported
     assert EXPECTED_TOP_LEVEL <= set(flagsparse.__all__)
+
+
+def test_optest_runtime_metadata_is_discoverable():
+    assert {"vendor_name", "device"} <= set(dir(flagsparse))
+
+
+@pytest.mark.parametrize(
+    "backend,vendor,device",
+    [
+        ("cuda", "nvidia", "cuda"),
+        ("metax", "metax", "cuda"),
+        ("mthreads", "mthreads", "musa"),
+        ("ascend", "ascend", "npu"),
+        ("xpu", "kunlunxin", "cuda"),
+        ("gcu", "enflame", "gcu"),
+        ("iluvatar", "iluvatar", "cuda"),
+    ],
+)
+def test_optest_runtime_metadata(monkeypatch, backend, vendor, device):
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from flagsparse.sparse_operations import _common as runtime
+
+    # The wrapper can set these module attributes explicitly; exercise the
+    # package's own lazy metadata regardless of test execution order.
+    monkeypatch.delitem(vars(flagsparse), "vendor_name", raising=False)
+    monkeypatch.delitem(vars(flagsparse), "device", raising=False)
+    monkeypatch.setattr(runtime, "_backend_name", lambda: backend)
+    monkeypatch.setattr(runtime, "_accel_device_type", lambda: device)
+    monkeypatch.setattr(runtime, "_accel_fallback_reason", lambda: None)
+    assert flagsparse.vendor_name == vendor
+    assert flagsparse.device == device
+
+
+@pytest.mark.parametrize(
+    "has_dcu_node,device_name,vendor",
+    [
+        (True, "gfx936", "hygon"),
+        (False, "Hygon DCU BW1000", "hygon"),
+        (False, "AMD Instinct MI300X", "amd"),
+    ],
+)
+def test_optest_rocm_vendor_metadata(monkeypatch, has_dcu_node, device_name, vendor):
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from flagsparse.sparse_operations import _common as runtime
+
+    monkeypatch.setattr(runtime, "_backend_name", lambda: "rocm")
+    monkeypatch.setattr(
+        runtime,
+        "os",
+        SimpleNamespace(path=SimpleNamespace(exists=lambda path: has_dcu_node)),
+    )
+    monkeypatch.setattr(
+        runtime.torch.cuda, "get_device_name", lambda index: device_name
+    )
+    assert runtime._optest_vendor_name() == vendor
+
+
+def test_optest_metadata_does_not_report_a_fallback_device(monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from flagsparse.sparse_operations import _common as runtime
+
+    monkeypatch.delitem(vars(flagsparse), "vendor_name", raising=False)
+    monkeypatch.delitem(vars(flagsparse), "device", raising=False)
+    monkeypatch.setattr(
+        runtime, "_accel_fallback_reason", lambda: "vendor runtime unavailable"
+    )
+    for name in ("vendor_name", "device"):
+        with pytest.raises(RuntimeError, match="vendor runtime unavailable"):
+            getattr(flagsparse, name)

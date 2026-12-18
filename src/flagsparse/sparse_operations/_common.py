@@ -1032,6 +1032,26 @@ def _backend_name():
     return "cuda"
 
 
+def _optest_vendor_name():
+    """Return the vendor identifier used by FlagOS optest for device masking."""
+    backend = _backend_name()
+    if backend == "rocm":
+        # Hygon and AMD share the ROCm backend. Use the same DCU device-node
+        # distinction as optest, with a device-name fallback for containers.
+        if os.path.exists("/dev/mkfd"):
+            return "hygon"
+        try:
+            name = torch.cuda.get_device_name(0).lower()
+        except Exception:
+            name = ""
+        if any(token in name for token in ("hygon", "dcu", "bw1000")):
+            return "hygon"
+        return "amd"
+    return {"cuda": "nvidia", "xpu": "kunlunxin", "gcu": "enflame"}.get(
+        backend, backend
+    )
+
+
 def _resolve_accel():
     """Resolve (module, device_type) together, so they can never disagree.
 

@@ -407,8 +407,19 @@ _FORMAT_EXPORTS = {
     "read_mtx_file",
 }
 
+_RUNTIME_EXPORTS = {"vendor_name", "device"}
+
 
 def __getattr__(name):
+    if name in _RUNTIME_EXPORTS:
+        from .sparse_operations import _common as _runtime
+
+        fallback = _runtime._accel_fallback_reason()
+        if fallback:
+            raise RuntimeError(fallback)
+        if name == "vendor_name":
+            return _runtime._optest_vendor_name()
+        return _runtime._accel_device_type()
     if name in _OPS_EXPORTS:
         from . import sparse_operations as _ops
 
@@ -426,4 +437,4 @@ def __getattr__(name):
 
 
 def __dir__():
-    return sorted(set(globals()) | _OPS_EXPORTS | _FORMAT_EXPORTS)
+    return sorted(set(globals()) | _OPS_EXPORTS | _FORMAT_EXPORTS | _RUNTIME_EXPORTS)

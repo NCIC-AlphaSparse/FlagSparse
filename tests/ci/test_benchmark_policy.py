@@ -16,6 +16,8 @@
 
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_DIR = PROJECT_ROOT / "benchmark"
 BENCHMARK_CONFTEST = BENCHMARK_DIR / "conftest.py"
@@ -60,6 +62,107 @@ def test_benchmark_pytest_json_record_plugin_exists():
     assert "def record_benchmark" in benchmark
     assert "pytest_terminal_summary" in benchmark
     assert "benchmark_result.json" in benchmark
+
+
+def test_core_benchmark_covers_only_delivery_parents(monkeypatch):
+    from benchmark import test_sparse_perf as benchmark
+    import run_flagsparse_pytest as runner
+    from tools.delivery_variants import load_delivery_variants
+
+    variants = load_delivery_variants()
+    parents = list(dict.fromkeys(variant["operator"] for variant in variants))
+    manifest = PROJECT_ROOT / "conf/operators.yaml"
+    assert len(variants) == 105 and len(parents) == 15
+    monkeypatch.setattr(benchmark, "DELIVERY_DIR", None)
+    cases = benchmark._benchmark_cases()
+    assert [case.values[0] for case in cases] == parents
+    assert all(case.values[0] in {mark.name for mark in case.marks} for case in cases)
+    assert set(parents) == set(benchmark.CORE_ARGS)
+    assert set(parents) <= set(runner.PERFORMANCE_COMMANDS)
+    assert {item["id"] for item in runner.load_operator_catalog(manifest)} == set(
+        parents
+    )
+    manual = {"spmm_bell", "alpha_spmm_alg1", "spsv_csr"}
+    catalog = {
+        item["id"]
+        for item in runner.load_operator_catalog(manifest, include_manual=True)
+    }
+    assert manual <= catalog - set(parents)
+    assert manual <= set(
+        runner.read_operator_metadata(
+            project_root=PROJECT_ROOT, operators_yaml=str(manifest)
+        )
+    )
+
+    # The fallback parser must enforce the same active registry, including
+    # when a standalone runner is used without PyYAML.
+    monkeypatch.setattr(runner, "yaml", None)
+    assert {item["id"] for item in runner.load_operator_catalog(manifest)} == set(
+        parents
+    )
+    assert {
+        item["id"]
+        for item in runner.load_operator_catalog(manifest, include_manual=True)
+    } == catalog
+
+    monkeypatch.setattr(benchmark, "DELIVERY_DIR", "delivery")
+    assert [case.values[0] for case in benchmark._benchmark_cases()] == parents
+
+
+@pytest.mark.parametrize(
+    "backend,op,measured",
+    [
+        ("cuda", "scatter", True),
+        ("cuda", "spmm_coo", True),
+        ("ascend", "spvv", True),
+        ("ascend", "scatter", True),
+        ("xpu", "spmv_csr", True),
+        ("xpu", "axpby", False),
+        ("gcu", "gather", False),
+    ],
+)
+def test_core_benchmark_uses_measured_backend_routes(
+    monkeypatch, tmp_path, backend, op, measured
+):
+    from benchmark import test_sparse_perf as benchmark
+
+    monkeypatch.setenv("FLAGSPARSE_BACKEND", backend)
+    if not measured:
+        with pytest.raises(
+            pytest.skip.Exception, match="No measured performance baseline"
+        ):
+            benchmark._core_command(op, backend, tmp_path)
+        return
+    template, matrix, args = benchmark._core_command(op, backend, tmp_path)
+    if backend == "ascend" and op == "scatter":
+        assert matrix.is_file()
+        assert args == ["--dtypes", "float32", "--q4-variants", ""]
+    elif op in {"scatter", "spvv"}:
+        assert matrix is None
+        assert "--cases" in args
+    else:
+        assert matrix.is_file()
+        assert "--synthetic" not in template
+
+
+def test_core_benchmark_rejects_empty_failed_and_missing_reference_results():
+    from benchmark import test_sparse_perf as benchmark
+
+    with pytest.raises(pytest.fail.Exception, match="emitted no case records"):
+        benchmark._core_details("scatter", [], "cuda")
+    row = {
+        "shape_detail": "case",
+        "status": "FAIL",
+        "latency": 0.1,
+        "latency_base": 0.2,
+        "speedup": 2.0,
+    }
+    details = [{"dtype": "float32", "result": [row]}]
+    with pytest.raises(pytest.fail.Exception, match="returned FAIL"):
+        benchmark._core_details("scatter", details, "cuda")
+    row.update(status="PASS", latency_base=None, speedup=None)
+    with pytest.raises(pytest.skip.Exception, match="No comparable measured"):
+        benchmark._core_details("scatter", details, "cuda")
 
 
 def test_spgemm_csv_is_written_incrementally():

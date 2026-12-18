@@ -217,8 +217,8 @@ def test_delivery_only_selects_exactly_the_operators_behind_the_variants():
     assert set(selected) == parents
     assert len(selected) == len(set(selected))
 
-    # The default is a superset: no variant goes unreported without the flag.
-    assert parents <= set(select("conf/operators.yaml", False))
+    # The default registry is now scoped to the same 15 delivery parents.
+    assert set(select("conf/operators.yaml", False)) == parents
 
     # The C API manifest spells the same `--delivery-only` intent with its own
     # `reporting: delivery` tag, and the two mechanisms have to agree on what that

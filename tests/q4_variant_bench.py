@@ -1275,6 +1275,13 @@ def append_to_csv(op, csv_path, rows):
 
 def run_and_append(op, inputs, csv_path, warmup, iters, variant_names=None, *, checkpoint=False):
     """Entry point for the scripts: measure ``op``'s q4 variants, append to ``csv_path``."""
+    if os.environ.get("FLAGSPARSE_OPTEST_CORE_ONLY") == "1" and variant_names is None:
+        # GEAM uses this module for its entire benchmark. Other scripts already
+        # measured their core case, so their extra delivery variants are omitted.
+        if op == "geam_csr":
+            variant_names = ("geam_csr_f32_int",)
+        else:
+            return 0
     if not csv_path:
         print("[q4] --q4-variants needs the script's CSV output option; skipped")
         return 0
