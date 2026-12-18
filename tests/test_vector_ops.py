@@ -36,6 +36,7 @@ import math
 import os
 import sys
 from pathlib import Path
+from statistics import median
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = PROJECT_ROOT / "src"
@@ -52,6 +53,7 @@ import flagsparse as fs  # noqa: E402
 from flagsparse.sparse_operations._common import (  # noqa: E402
     _benchmark_cuda_op,
     _is_ascend_runtime,
+    _is_maca_runtime,
 )
 
 DEFAULT_CASES = "32768:1024,131072:4096,524288:16384,1048576:65536"
@@ -141,6 +143,16 @@ def _ratio(base, ours):
     return None if base is None or not ours else base / ours
 
 
+def _measure_spvv(op, warmup, iters):
+    # Short wall-clock batches on MACA can catch a CPU quota stall between
+    # GPU launches. Use the same median-of-batches estimator for both paths.
+    samples = []
+    for _ in range(5):
+        result, elapsed_ms = _benchmark_cuda_op(op, warmup, iters)
+        samples.append(elapsed_ms)
+    return result, median(samples)
+
+
 def _run_case(op, dtype, spvv_op, dense_size, nnz, warmup, iters, gen, out_dtype=None):
     dev = accelerator_device()
     compute = out_dtype or _compute_dtype(dtype)
@@ -221,8 +233,13 @@ def _run_case(op, dtype, spvv_op, dense_size, nnz, warmup, iters, gen, out_dtype
             torch_calls += 1
             return y_torch
 
+    measure = (
+        _measure_spvv
+        if op == "spvv" and _is_maca_runtime() and dtype in (torch.float32, torch.complex64)
+        else _benchmark_cuda_op
+    )
     row["triton_max_error"] = err
-    _, row["triton_ms"] = _benchmark_cuda_op(ours, warmup, iters)
+    _, row["triton_ms"] = measure(ours, warmup, iters)
     validate_axpby = op == "axpby" and _is_ascend_runtime() and dtype == torch.complex64
     if validate_axpby:
         expected = cann_axpby.expected_after(
@@ -249,7 +266,7 @@ def _run_case(op, dtype, spvv_op, dense_size, nnz, warmup, iters, gen, out_dtype
 
         if validate_axpby:
             before = check_torch_axpby(torch_op())
-        result, elapsed = _benchmark_cuda_op(torch_op, warmup, iters)
+        result, elapsed = measure(torch_op, warmup, iters)
         if validate_axpby:
             row["pytorch_max_error"] = max(before, check_torch_axpby(result))
         row["pytorch_ms"] = elapsed

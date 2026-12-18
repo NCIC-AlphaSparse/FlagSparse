@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Complex Axpby fusion is restricted to MACA and bounded dense sizes."""
+"""Axpby fusion is restricted to MACA and bounded dense sizes."""
 
 import importlib
 
@@ -12,8 +12,12 @@ maca_vector = importlib.import_module("flagsparse.sparse_operations._vector_maca
 
 
 @pytest.mark.parametrize("maca", [False, True])
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128, torch.float32])
-def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype):
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.complex64, torch.complex128, torch.float32, torch.float16, torch.float64],
+)
+@pytest.mark.parametrize("overlap", [False, True])
+def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype, overlap):
     monkeypatch.setattr(vector, "_is_maca_runtime", lambda: maca)
     for name in (
         "_is_mthreads_runtime",
@@ -39,10 +43,11 @@ def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype):
     monkeypatch.setattr(
         maca_vector, "axpby_complex", lambda *args: calls.append("maca")
     )
+    monkeypatch.setattr(maca_vector, "axpby_real", lambda *args: calls.append("real"))
     y = torch.ones(7, dtype=dtype)
     assert (
         vector.flagsparse_axpby(
-            torch.ones(1, dtype=dtype),
+            y[:1] if overlap else torch.ones(1, dtype=dtype),
             torch.tensor([3], dtype=torch.int32),
             y,
             1.5,
@@ -51,9 +56,14 @@ def test_fused_backend_and_dtype_scope(monkeypatch, maca, dtype):
         )
         is y
     )
-    assert calls == (
-        ["maca"] if maca and dtype == torch.complex64 else ["generic", "generic"]
-    )
+    if (
+        maca
+        and not overlap
+        and dtype in (torch.float16, torch.float32, torch.complex64)
+    ):
+        assert calls == ["maca" if dtype == torch.complex64 else "real"]
+    else:
+        assert calls == ["generic", "generic"]
 
 
 @pytest.mark.parametrize("size", [4 * 1024 * 1024, 4 * 1024 * 1024 + 1])

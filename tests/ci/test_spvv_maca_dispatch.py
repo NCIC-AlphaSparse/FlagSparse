@@ -31,7 +31,7 @@ def test_backend_and_dtype_scope(monkeypatch, maca, dtype, out_dtype, op):
     monkeypatch.setattr(vector, "_is_rocm_runtime", lambda: False)
     monkeypatch.setattr(vector, "_is_ascend_runtime", lambda: False)
     monkeypatch.setattr(vector, "_is_iluvatar_runtime", lambda: False)
-    monkeypatch.setattr(vector, "_backend_name", lambda: "cuda")
+    monkeypatch.setattr(vector, "_backend_name", lambda: "maca" if maca else "other")
     monkeypatch.setattr(vector, "_is_accel_tensor", lambda tensor: True)
     calls = []
 
@@ -42,29 +42,42 @@ def test_backend_and_dtype_scope(monkeypatch, maca, dtype, out_dtype, op):
     monkeypatch.setattr(vector, "_spvv_complex_kernel", Kernel())
     monkeypatch.setattr(vector, "_spvv_real_kernel", Kernel())
 
-    def specialized(values, indices, y, conj):
-        calls.append("maca")
-        assert conj == (op == "conj")
-        return torch.zeros((), dtype=dtype)
+    def small(values, indices, y):
+        calls.append("small")
+        return torch.zeros((), dtype=torch.float32)
 
-    monkeypatch.setattr(maca_vector, "spvv", specialized)
-    vector.flagsparse_spvv(
-        torch.ones(2, dtype=dtype),
-        torch.tensor([0, 1], dtype=torch.int32),
-        torch.ones(3, dtype=dtype),
+    monkeypatch.setattr(maca_vector, "spvv_small", small)
+    values = torch.tensor([1, 2], dtype=dtype)
+    if dtype.is_complex:
+        values[0] = 1 + 2j
+    result = vector.flagsparse_spvv(
+        values,
+        torch.tensor([2, 0], dtype=torch.int32),
+        torch.tensor([1, 2, 3], dtype=dtype),
         op=op,
         validate=False,
         out_dtype=out_dtype,
     )
-    assert calls == (
-        ["maca"] if maca and dtype in (torch.float32, torch.complex64) else ["generic"]
-    )
+    if maca and dtype in (torch.float32, torch.complex64):
+        assert calls == []
+        expected = 5
+        if dtype.is_complex:
+            expected += -6j if op == "conj" else 6j
+        torch.testing.assert_close(result, torch.tensor(expected, dtype=dtype))
+    elif maca and (dtype == torch.float16 or out_dtype == torch.float32):
+        assert calls == ["small"]
+    else:
+        assert calls == ["generic"]
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.complex64, torch.float16, torch.int8]
+)
 @pytest.mark.parametrize("nnz", [4096, 4097, 65536, 65537])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_size_and_determinism_gate(monkeypatch, dtype, nnz, deterministic):
+    monkeypatch.setattr(vector, "_backend_name", lambda: "maca")
+    monkeypatch.setattr(vector, "_is_mthreads_runtime", lambda: False)
     monkeypatch.setattr(vector, "_is_maca_runtime", lambda: True)
     monkeypatch.setattr(vector, "_is_rocm_runtime", lambda: False)
     monkeypatch.setattr(vector, "_is_ascend_runtime", lambda: False)
@@ -80,13 +93,22 @@ def test_size_and_determinism_gate(monkeypatch, dtype, nnz, deterministic):
         raise GenericReached
 
     monkeypatch.setattr(vector, "_real_dtype", real_dtype)
-    marker = torch.zeros((), dtype=dtype)
-    monkeypatch.setattr(maca_vector, "spvv", lambda *args: marker)
+    marker = torch.zeros((), dtype=torch.float32)
+    monkeypatch.setattr(maca_vector, "spvv_small", lambda *args: marker)
     values = torch.ones(nnz, dtype=dtype)
-    indices = torch.zeros(nnz, dtype=torch.int32)
-    y = torch.ones(1, dtype=dtype)
-    if nnz <= 65536 and (nnz <= 4096 or not deterministic):
-        assert vector.flagsparse_spvv(values, indices, y, validate=False) is marker
-    else:
+    indices = torch.arange(nnz, dtype=torch.int32)
+    out_dtype = torch.float32 if dtype == torch.int8 else None
+
+    def run():
+        return vector.flagsparse_spvv(
+            values, indices, values, validate=False, out_dtype=out_dtype
+        )
+
+    if nnz > 65536:
         with pytest.raises(GenericReached):
-            vector.flagsparse_spvv(values, indices, y, validate=False)
+            run()
+    elif nnz <= 4096 and dtype in (torch.float16, torch.int8):
+        assert run() is marker
+    else:
+        expected_dtype = torch.complex64 if dtype.is_complex else torch.float32
+        torch.testing.assert_close(run(), torch.tensor(nnz, dtype=expected_dtype))

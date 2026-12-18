@@ -12,52 +12,23 @@ _AXPBY_INDEX_CACHE = TensorPlanCache()
 
 
 @triton.jit
-def _spvv_reduce(OUT, X, IDX, Y, NNZ, COMPLEX: tl.constexpr,
-                 CONJ: tl.constexpr, ATOMIC: tl.constexpr, BLOCK: tl.constexpr):
-    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+def _spvv_small(OUT, X, IDX, Y, NNZ, BLOCK: tl.constexpr):
+    pos = tl.arange(0, BLOCK)
     valid = pos < NNZ
     idx = tl.load(IDX + pos, valid, 0)
-    if COMPLEX:
-        components = tl.arange(0, 2)
-        x = tl.load(X + 2 * pos[:, None] + components[None, :], valid[:, None], 0.)
-        y = tl.load(Y + 2 * idx[:, None] + components[None, :], valid[:, None], 0.)
-        xr, xi = tl.split(x)
-        yr, yi = tl.split(y)
-        if CONJ:
-            xi = -xi
-        real = tl.sum(xr * yr - xi * yi, 0)
-        imag = tl.sum(xr * yi + xi * yr, 0)
-        if ATOMIC:
-            tl.atomic_add(OUT, real, sem="relaxed")
-            tl.atomic_add(OUT + 1, imag, sem="relaxed")
-        else:
-            tl.store(OUT, real)
-            tl.store(OUT + 1, imag)
-    else:
-        x = tl.load(X + pos, valid, 0.)
-        y = tl.load(Y + idx, valid, 0.)
-        total = tl.sum(x * y, 0)
-        if ATOMIC:
-            tl.atomic_add(OUT, total, sem="relaxed")
-        else:
-            tl.store(OUT, total)
+    x = tl.load(X + pos, valid, 0.).to(tl.float32)
+    y = tl.load(Y + idx, valid, 0.).to(tl.float32)
+    tl.store(OUT, tl.sum(x * y, 0))
 
 
-def spvv(values, indices, y, conj):
-    """MACA float32/complex64 dot; multi-block sums use independent zeroed output."""
+def spvv_small(values, indices, y):
+    """Reduce small half/integer sparse dots in one MACA Triton launch."""
     nnz = values.numel()
-    block = max(64, triton.next_power_of_2(nnz)) if nnz <= 4096 else 1024
-    parts = max(1, triton.cdiv(nnz, block))
-    complex_ = values.dtype == torch.complex64
-    result = (torch.zeros if parts > 1 else torch.empty)((), dtype=values.dtype, device=y.device)
-    x = values.resolve_conj().resolve_neg()
-    dense = y.resolve_conj().resolve_neg()
-    if complex_:
-        x, dense, output = map(torch.view_as_real, (x, dense, result))
-    else:
-        output = result
-    _spvv_reduce[(parts,)](output, x, indices.contiguous(), dense, nnz,
-                          complex_, conj, parts > 1, block, num_warps=4)
+    block = max(64, triton.next_power_of_2(nnz))
+    result = torch.empty((), dtype=torch.float32, device=y.device)
+    _spvv_small[(1,)](
+        result, values, indices.contiguous(), y, nnz, block, num_warps=4
+    )
     return result
 
 
@@ -96,6 +67,18 @@ def _axpby_complex(Y, V, OWNER, N, AR, AI, BR, BI,
     tl.store(Y + 2 * row[:, None] + parts[None, :], result, valid[:, None])
 
 
+@triton.jit
+def _axpby_real(Y, V, OWNER, N, AR, BR, COMPUTE: tl.constexpr,
+                BLOCK: tl.constexpr):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = row < N
+    pos = tl.load(OWNER + row, valid, -1)
+    value = tl.load(V + pos, valid & (pos >= 0), 0).to(COMPUTE)
+    previous = tl.load(Y + row, valid, 0).to(COMPUTE)
+    update = tl.where(pos >= 0, AR * value, 0.)
+    tl.store(Y + row, BR * previous + update, valid)
+
+
 def axpby_complex(values, indices, y, ar, ai, br, bi):
     """One writer per dense element, using the API's unique-index contract.
 
@@ -115,3 +98,22 @@ def axpby_complex(values, indices, y, ar, ai, br, bi):
     _axpby_complex[(triton.cdiv(n, 512),)](
         torch.view_as_real(y), torch.view_as_real(values), owner, n,
         ar, ai, br, bi, ai != 0., bi != 0., 512, num_warps=4)
+
+
+def axpby_real(values, indices, y, alpha, beta):
+    """Fuse dense scaling and sparse updates into one launch for unique indices."""
+    n = y.numel()
+    if not n or (not values.numel() and beta == 1.):
+        return
+    owner = _AXPBY_INDEX_CACHE.get((indices,), (n,))
+    if owner is None:
+        owner = torch.full((n,), -1, dtype=torch.int32, device=y.device)
+        nnz = indices.numel()
+        if nnz:
+            _inverse[(triton.cdiv(nnz, 256),)](
+                owner, indices.contiguous(), nnz, n, 256, num_warps=4)
+        _AXPBY_INDEX_CACHE.put((indices,), (n,), owner)
+    compute = tl.float32
+    block = 1024
+    _axpby_real[(triton.cdiv(n, block),)](
+        y, values, owner, n, alpha, beta, compute, block, num_warps=4)

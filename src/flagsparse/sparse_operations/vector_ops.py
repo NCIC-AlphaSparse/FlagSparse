@@ -454,11 +454,15 @@ def flagsparse_axpby(
 
         axpby(values, kernel_idx, y, a_re, a_im, b_re, b_im)
     elif (
-        _is_maca_runtime() and y.dtype == torch.complex64
+        _is_maca_runtime() and y.dtype in (torch.float16, torch.float32, torch.complex64)
         and y.numel() <= 4 * 1024 * 1024
+        and not torch._C._overlaps(values, y)
     ):
-        from ._vector_maca import axpby_complex
-        axpby_complex(values, indices, y, a_re, a_im, b_re, b_im)
+        from ._vector_maca import axpby_complex, axpby_real
+        if is_complex:
+            axpby_complex(values, indices, y, a_re, a_im, b_re, b_im)
+        else:
+            axpby_real(values, indices, y, a_re, b_re)
     elif (
         _is_mthreads_runtime() and y.dtype in (torch.float16, torch.bfloat16)
         and y.numel() <= 4 * 1024 * 1024
@@ -664,14 +668,35 @@ def flagsparse_spvv(
         from ._vector_musa import spvv_int8
 
         result = spvv_int8(values, kernel_idx, y, compute)
-    elif (_is_maca_runtime() and values.dtype in (torch.float32, torch.complex64)
-            and values.numel() <= 65536
-            and (values.numel() <= 4096 or not torch.are_deterministic_algorithms_enabled())):
-        # MACA dots use one-block reduction or a direct sum into independent output.
-        # Floating-point atomics are excluded when deterministic algorithms are required.
-        from ._vector_maca import spvv
+    elif (
+        _is_maca_runtime()
+        and values.numel() <= 65536
+        and (
+            values.dtype in (torch.float32, torch.complex64)
+            or (
+                values.numel() > 4096
+                and values.dtype in (torch.float16, torch.int8)
+                and compute == torch.float32
+            )
+        )
+    ):
+        # MACA's gather plus native vector dot avoids the slow multi-program
+        # Triton reduction path for these launch-bound sparse-vector sizes.
+        gathered = y.index_select(0, kernel_idx).to(compute)
+        lhs = values.to(compute)
+        if _is_complex_dtype(compute):
+            result = torch.vdot(lhs, gathered) if op == "conj" else torch.dot(lhs, gathered)
+        else:
+            result = torch.dot(lhs, gathered)
+    elif (
+        _is_maca_runtime()
+        and values.numel() <= 4096
+        and values.dtype in (torch.float16, torch.int8)
+        and compute == torch.float32
+    ):
+        from ._vector_maca import spvv_small
 
-        result = spvv(values, kernel_idx, y, op == "conj")
+        result = spvv_small(values, kernel_idx, y)
     elif (_is_rocm_runtime() and values.numel() <= 65536
           and values.dtype in (torch.float16, torch.int8, torch.float32, torch.complex64)):
         from ._vector_rocm import spvv
