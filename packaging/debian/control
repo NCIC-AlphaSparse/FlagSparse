@@ -5,7 +5,7 @@ Maintainer: FlagOS Contributors <contact@flagos.io>
 Build-Depends: debhelper-compat (= 13),
                dh-python,
                python3-all,
-               python3-setuptools,
+               python3-setuptools (>= 61~),
                python3-wheel,
                pybuild-plugin-pyproject
 Standards-Version: 4.6.2
