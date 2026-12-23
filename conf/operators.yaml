@@ -571,9 +571,9 @@ manual_ops:
 # Delivery-report registrations. Python and C API summary writers both consume
 # this field. Add a record here before wiring a new reportable variant.
 #
-# One registry, 105 variants: the original 20 (fork/list.xlsx, 2026-09-21), 45 more
-# from docs/NEW_OPERATORS_CUSPARSE_12_5.md, and 40 from docs/NEW_OPERATORS_BATCH3.md
-# (2026-11-02).
+# One registry, 96 variants: 11 of the original 20 (fork/list.xlsx, 2026-09-21),
+# 45 from docs/NEW_OPERATORS_CUSPARSE_12_5.md and 40 from docs/NEW_OPERATORS_BATCH3.md.
+# Nine f64/c64 variants were removed from delivery on 2026-12-23.
 # There is no separate `q4_variants:` list -- a variant's pytest cases, Python
 # benchmark rows and C API benchmark rows are all found by its `id`
 # (tests/pytest/test_q4_variants_accuracy.py, the `variant` CSV column, the
@@ -581,32 +581,23 @@ manual_ops:
 #
 # `capi: true` means the C API implements that exact (operator, dtype, opA):
 # derived from capi/conf/operators.yaml's `status`/`dtypes`/`mixed_dtypes`/`ops`
-# and checked both ways by tests/ci/test_delivery_variant_registry.py. The first 65
-# are `true` since 2026-10-08 (the origin/q4 C API work, ported and benchmarked on
+# and checked both ways by tests/ci/test_delivery_variant_registry.py. The original
+# 65 became `true` on 2026-10-08 (the origin/q4 C API work, ported and benchmarked on
 # CUDA), and the 40 batch-3 variants since 2026-11-02 (C API routes added and every
 # one benchmarked on CUDA, RTX 5090). A variant added later that the C API cannot
 # run yet goes in as `false`.
 delivery_variants:
   - {id: gather_f16_int, operator: gather, format: sparse_vector, dtype: f16, capi: true}
   - {id: gather_f32_int, operator: gather, format: sparse_vector, dtype: f32, capi: true}
-  - {id: gather_f64_int, operator: gather, format: sparse_vector, dtype: f64, capi: true}
   - {id: gather_c32_int, operator: gather, format: sparse_vector, dtype: c32, capi: true}
-  - {id: gather_c64_int, operator: gather, format: sparse_vector, dtype: c64, capi: true}
   - {id: scatter_f16_int, operator: scatter, format: sparse_vector, dtype: f16, capi: true}
   - {id: scatter_f32_int, operator: scatter, format: sparse_vector, dtype: f32, capi: true}
-  - {id: scatter_f64_int, operator: scatter, format: sparse_vector, dtype: f64, capi: true}
   - {id: scatter_c32_int, operator: scatter, format: sparse_vector, dtype: c32, capi: true}
-  - {id: scatter_c64_int, operator: scatter, format: sparse_vector, dtype: c64, capi: true}
   - {id: spmv_csr_f32_int_non, operator: spmv_csr, format: csr, dtype: f32, capi: true}
-  - {id: spmv_csr_f64_int_non, operator: spmv_csr, format: csr, dtype: f64, capi: true}
   - {id: spmv_coo_f32_int_non, operator: spmv_coo, format: coo, dtype: f32, capi: true}
-  - {id: spmv_coo_f64_int_non, operator: spmv_coo, format: coo, dtype: f64, capi: true}
   - {id: spmm_csr_f32_int_non_non_row, operator: spmm_csr, format: csr, dtype: f32, capi: true}
-  - {id: spmm_csr_f64_int_non_non_row, operator: spmm_csr, format: csr, dtype: f64, capi: true}
   - {id: spmm_coo_f32_int_non_non_row, operator: spmm_coo, format: coo, dtype: f32, capi: true}
-  - {id: spmm_coo_f64_int_non_non_row, operator: spmm_coo, format: coo, dtype: f64, capi: true}
   - {id: sddmm_csr_f32_int_non_non_row, operator: sddmm_csr, format: csr, dtype: f32, capi: true}
-  - {id: sddmm_csr_f64_int_non_non_row, operator: sddmm_csr, format: csr, dtype: f64, capi: true}
   - {id: scatter_i8_int, operator: scatter, format: sparse_vector, dtype: i8, capi: true}
   - {id: axpby_f16_int, operator: axpby, format: sparse_vector, dtype: f16, capi: true}
   - {id: spmv_sell_f32_int_non, operator: spmv_sell, format: sell, dtype: f32, capi: true}

@@ -10,8 +10,8 @@ from tools.delivery_variants import load_delivery_variants
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# `delivery_variants:` in conf/operators.yaml holds 105 variants: the 20 originally
-# delivered to the C API, 45 more from docs/NEW_OPERATORS_CUSPARSE_12_5.md, and the
+# `delivery_variants:` in conf/operators.yaml holds 96 variants: 11 of the original
+# 20 delivered to the C API, 45 from docs/NEW_OPERATORS_CUSPARSE_12_5.md, and the
 # 40 of docs/NEW_OPERATORS_BATCH3.md (2026-11-02). There is no separate "q4" list
 # any more -- a variant's pytest
 # cases and benchmark rows are found by its `id`
@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # was benchmarked the same way. Pinned so a regression -- a manifest entry
 # narrowed, an op dropped -- fails here by name.
 CAPI_FALSE_IDS = []
-CAPI_TRUE_COUNT = 105
+CAPI_TRUE_COUNT = 96
 
 # The C API manifest names dtypes by the width of the whole value (c64 = complex of
 # two fp32); the registry names the component (c32 = complex64).
@@ -117,10 +117,22 @@ def _capi_derived_true(variant: dict, capi_ops: dict) -> tuple[bool, str]:
     return True, "ok"
 
 
-def test_delivery_registry_has_105_unique_variants():
+def test_delivery_registry_has_96_unique_variants():
     variants = load_delivery_variants(ROOT / "conf" / "operators.yaml")
     ids = [variant["id"] for variant in variants]
-    assert len(ids) == 105 and len(set(ids)) == 105
+    assert len(ids) == 96 and len(set(ids)) == 96
+    removed = {
+        "gather_c64_int",
+        "gather_f64_int",
+        "scatter_c64_int",
+        "scatter_f64_int",
+        "sddmm_csr_f64_int_non_non_row",
+        "spmm_coo_f64_int_non_non_row",
+        "spmm_csr_f64_int_non_non_row",
+        "spmv_coo_f64_int_non",
+        "spmv_csr_f64_int_non",
+    }
+    assert removed.isdisjoint(ids)
 
 
 def test_the_capi_true_subset_is_pinned():
@@ -166,8 +178,10 @@ def test_the_capi_manifests_own_delivery_scope_has_not_grown():
         if op.get("status") == "implemented" and op.get("reporting") == "delivery"
     }
     assert set(delivered) == CAPI_DELIVERY_OPERATORS
+    for operator in ("gather", "scatter"):
+        assert delivered[operator] == {"f16", "f32", "c64"}
     for operator in ("spmv_csr", "spmv_coo", "spmm_csr", "spmm_coo", "sddmm_csr"):
-        assert delivered[operator] == {"f32", "f64"}, (operator, delivered[operator])
+        assert delivered[operator] == {"f32"}, (operator, delivered[operator])
 
 
 def test_both_summary_writers_consume_the_shared_delivery_registry():

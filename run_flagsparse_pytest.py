@@ -122,31 +122,28 @@ STATUS_TO_FLAGGEMS = {
 # default sweeps also cover int64 and trans/conj (spmm_csr: 720 rows, 120 of
 # them delivery), which on MetaX C550 ran past a 900 s --timeout. Injected only
 # under --delivery-only, BEFORE --benchmark-args/--op-benchmark-args, so an
-# explicit user flag still wins (argparse keeps the last value). Parents absent
-# here (sddmm_csr) already sweep only delivery axes.
+# explicit user flag still wins (argparse keeps the last value).
 #
-# The dtype list is spelled out too, in both directions. gather/scatter deliver
-# every dtype the script knows. spmv_csr/spmv_coo/spmm_csr/spmm_coo deliver only
-# float32 and float64 (the complex variants left the delivery list on 2026-09-21),
-# while the scripts sweep complex by default; benchmarking it would only produce
-# rows no delivery variant reads. When a dtype is added to the delivery list, add
-# it here as well: a script whose default omits it reports NotFound for the
-# variant ("the benchmark recorded no <dtype> rows"), which reads like a pass.
+# The dtype list covers the classic, untagged delivery rows. Mixed, complex
+# matrix and other added variants use the scripts' tagged q4 benchmarks.
+# Double-precision variants removed from delivery remain available in normal sweeps.
 DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
     "gather": (
         "--index-dtypes",
         "int32",
         "--value-dtypes",
-        "float16,float32,float64,complex64,complex128",
+        "float16,float32,complex64",
     ),
-    "scatter": ("--index-dtypes", "int32"),
+    "scatter": (
+        "--index-dtypes", "int32", "--value-dtypes", "float16,float32,complex64,int8"
+    ),
     "spmv_csr": (
         "--index-dtype",
         "int32",
         "--ops",
         "non",
         "--dtypes",
-        "float32,float64",
+        "float32",
     ),
     "spmv_coo": (
         "--index-dtypes",
@@ -154,7 +151,7 @@ DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
         "--ops",
         "non",
         "--dtypes",
-        "float32,float64",
+        "float32",
     ),
     "spmm_csr": (
         "--index-dtypes",
@@ -162,9 +159,10 @@ DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
         "--ops",
         "non",
         "--dtypes",
-        "float32,float64",
+        "float32",
     ),
-    "spmm_coo": ("--index-dtypes", "int32", "--dtypes", "float32,float64"),
+    "spmm_coo": ("--index-dtypes", "int32", "--dtypes", "float32"),
+    "sddmm_csr": ("--dtype", "float32"),
     # SpGEMM's FP32 child also appends the registered complex64 variant.
     "spgemm_csr": ("--dtypes", "float32"),
 }
@@ -2371,6 +2369,8 @@ def _run_spgemm_split_dtypes(
         with csv_path.open("r", encoding="utf-8", newline="") as handle:
             dtype_rows = list(csv.DictReader(handle))
         raw_row_count += len(dtype_rows)
+        for row in dtype_rows:
+            row.setdefault("variant", "")
         filtered_rows, metadata = filter_interrupted_performance_rows(
             dtype_rows,
             output=stdout + ("\n" if stdout and stderr else "") + stderr,
@@ -3464,6 +3464,8 @@ def run_performance(
         try:
             with csv_path.open("r", encoding="utf-8", newline="") as handle:
                 raw_rows = list(csv.DictReader(handle))
+            for row in raw_rows:
+                row.setdefault("variant", "")
             raw_rows, scaled_info = _apply_scaled_baseline(op, csv_path, raw_rows)
             if scaled_info is not None:
                 result["scaled_baseline"] = scaled_info

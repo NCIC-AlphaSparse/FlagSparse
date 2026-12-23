@@ -356,7 +356,7 @@ def test_core_benchmark_skips_the_runtime_fallback(
     )
     with pytest.raises(pytest.skip.Exception, match="vendor runtime unavailable"):
         benchmark.test_core_performance(
-            "scatter", tmp_path, lambda details: None, monkeypatch
+            "scatter", tmp_path, lambda details: None, monkeypatch, request=None
         )
 
 
@@ -459,7 +459,9 @@ def test_optest_benchmark_scales_before_recording(
 
     monkeypatch.setattr(benchmark, "run_performance", performance)
     recorded = []
-    benchmark.test_core_performance("spmv_csr", tmp_path, recorded.extend, monkeypatch)
+    benchmark.test_core_performance(
+        "spmv_csr", tmp_path, recorded.extend, monkeypatch, request=None
+    )
     missing, local = recorded[0]["result"]
     assert local["speedup"] == 4
     assert local["latency_base"] == 4

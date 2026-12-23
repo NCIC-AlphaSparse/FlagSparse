@@ -37,11 +37,10 @@ pip install . --no-deps --no-build-isolation
 pip install torch triton cupy-cuda12x
 ```
 
-## 复现交付测试（20 个变体 × 10 个矩阵）
+## 复现交付测试（96 个变体 × 10 个矩阵）
 
-交付物就是这一轮跑出的 `summary.json`：`conf/operators.yaml` 里登记的 **20 个交付变体**
-（`delivery_variants`：gather、scatter 的 f16/f32/f64/c32/c64，以及 spmv_csr、spmv_coo、spmm_csr、
-spmm_coo、sddmm_csr 的 f32/f64）的**精度和性能**，
+交付物就是这一轮跑出的 `summary.json`：`conf/operators.yaml` 里登记的 **96 个交付变体**
+（`delivery_variants`，覆盖 15 个父算子）的**精度和性能**，
 性能测 **10 个 MatrixMarket 矩阵**（`conf/operators.yaml` 的 `delivery_matrices`），热身 5 次、计时 20 次。
 `--benchmark-input` 仍然给装有那 30 个 `.mtx` 的目录：`--delivery-only` 会自动只保留清单里的 10 个，
 不需要额外参数；目录里缺其中任何一个时（比如用 `tests/data` 做冒烟、或拷贝不全）不做过滤，
@@ -57,12 +56,12 @@ timeout -s KILL 21600 python3 run_flagsparse_pytest.py \
   --benchmark-input <30 个 .mtx 所在目录> --benchmark-warmup 5 --benchmark-iters 20 \
   --results-dir pytest_results_<后端>_delivery
 
-python3 tools/delivery_table.py pytest_results_<后端>_delivery      # 打印 20 行结果表，缺变体时退出码为 1
+python3 tools/delivery_table.py pytest_results_<后端>_delivery      # 打印 96 行结果表，缺变体时退出码为 1
 ```
 
 | 参数 | 为什么不能省 |
 |---|---|
-| `--delivery-only` | 只跑 20 个变体背后的 7 个父算子，把每个 benchmark 的 sweep 收窄到交付范围（int32 索引、`non` 操作），并只保留输入目录里的 10 个交付矩阵。不加会读 18 个算子的超集，并跑完整的 int64/trans/conj 组合 |
+| `--delivery-only` | 运行 96 个变体对应的 15 个父算子，收窄普通性能测试的 dtype 和操作范围，包含带变体标记的交付规格，并保留输入目录里的 10 个交付矩阵 |
 | `--mode normal` | `quick` 每类 shape 只留一个，少跑约四成用例，还恰好跳过两个历史上出过问题的用例 |
 | `--timeout 3600` | 每个算子每个阶段的超时（逐矩阵运行的路径是每个矩阵）。默认 `0` 表示内核挂住就永远等下去 |
 | 外层 `timeout -s KILL` | 内核卡死时进程卡在驱动里，Ctrl-C 送不进去 |
@@ -84,7 +83,7 @@ python3 tools/delivery_table.py pytest_results_<后端>_delivery      # 打印 2
 `--timeout`；`NotFound` 表示没有该变体的行（没跑，或本后端没有配置）；`NoBaseline`（C API）表示
 内核跑通且精度通过，只是厂商库没有这个 dtype/算子可比。CUDA 上（RTX 5090，2026-09-17，sweep
 收窄之前，当时的清单是 40 个变体）全程 79 分钟，最慢的是 SpSV 和 SpGEMM，各约 20 分钟；
-这两个现在都不在 20 个变体的清单里，整份清单还没有完整计时过。
+当时随后收窄了交付清单，当前清单已包含 SpGEMM CSR。
 
 精度阶段的 `Skipped`：**有通过、无失败时，只因“能力边界”而跳过的用例不会把状态降成 `Skipped`**，
 它们仍计入 `skipped` 并列在 `details.skipped` 里。目前豁免的只有两条原因
@@ -223,7 +222,7 @@ python tests/test_spmm_coo.py $M --warmup 2 --iters 5
 
 看时间数据前先确认没有别的任务在争抢 GPU。
 
-**5. 统一运行器。** 交付测试用[复现交付测试](#复现交付测试20-个变体--10-个矩阵)一节的命令。
+**5. 统一运行器。** 交付测试用[复现交付测试](#复现交付测试96-个变体--10-个矩阵)一节的命令。
 其中的 `--timeout 3600` 保证卡住的算子不会让整轮停摆：该算子记为 `Timeout`，然后继续往下跑。
 在 DCU 上会死锁的 SpSV/SpSM 已不在交付清单里，但显式 `--ops spsv_csr,...` 仍会跑到它们；
 那时 `--gpus 0,1` 单独用没有用 —— 它只是把算子分成两条队列，含 SpSV/SpSM 的那条照样要等到超时。
@@ -233,7 +232,7 @@ DCU 上的完整验证流程（环境检查、旧安装包陷阱、如何确认�
 
 ### 在 MetaX / MACA C550 上跑测试
 
-**交付测试**（20 个变体）用[复现交付测试](#复现交付测试20-个变体--10-个矩阵)一节的命令，
+**交付测试**（96 个变体）用[复现交付测试](#复现交付测试96-个变体--10-个矩阵)一节的命令，
 按表中沐曦那一行设置；确切命令见 [docs/MACA.md](docs/MACA.md) 0.5 节。
 
 下面这条是另一回事：连同 CSC、BSR 等其他算子一起的**全量 sweep**，PyTorch 基线，30 个
@@ -264,7 +263,7 @@ BSR 脚本会保留已完成的 `PASS`/`FAIL` case、重试此前的 `ERROR` cas
 
 ### 在昇腾 910B 上跑测试
 
-只能使用 6、7 号 NPU。交付测试用[复现交付测试](#复现交付测试20-个变体--10-个矩阵)一节的命令，
+只能使用 6、7 号 NPU。交付测试用[复现交付测试](#复现交付测试96-个变体--10-个矩阵)一节的命令，
 按表中昇腾那一行设置；确切命令、以 PyTorch-NPU 为基线的 5 个算子（其余只做能力探测）、
 环境检查和已知限制见 [docs/ASCEND.md](docs/ASCEND.md)。
 
@@ -303,17 +302,17 @@ python -m tools.run_optest --gpus 0 --quick \
 
 `--gpus` 使用 `flagos-gpu-check` 返回的设备编号。上面的命令用于三个父算子的冒烟测试。
 
-中央 CI 使用标准 pytest 性能入口。普通模式按 `conf/operators.yaml` 的 105 项交付清单注册 15 个父算子，可直接按算子 ID 和 marker 验证：
+中央 CI 使用标准 pytest 性能入口。普通模式按 `conf/operators.yaml` 的 96 项交付清单注册 15 个父算子，可直接按算子 ID 和 marker 验证：
 
 ```bash
 pytest benchmark/ -m scatter --level core --record json --output benchmark_scatter.json
 ```
 
-当前 15 个交付父算子配置了 core 性能用例，复用各后端已有的真实计时与厂商或同设备 PyTorch 基线。Gather、Scatter 等采用合成输入，CSR SpMV/SpMM 保留 `wave.mtx`，其他矩阵算子使用小规模可复现输入。完整交付变体由 Delivery 模式运行。缺少有效本机性能基线时记录 skip。`conf/operators.yaml` 的 `ops` 仅登记交付父算子，其他 API 的元数据保存在 `manual_ops`，供本地显式测试使用。
+当前 15 个交付父算子配置了 core 性能用例，复用各后端已有的真实计时与厂商或同设备 PyTorch 基线。Gather、Scatter 等采用合成输入，CSR SpMV/SpMM 保留 `wave.mtx`，其他矩阵算子使用小规模可复现输入。MUSA 的 14 个 core 父算子使用 C API 的 muSPARSE 基线，SELL SpMV 可启用 H800 折算。完整交付变体由 Delivery 模式运行。缺少有效性能基线时记录 skip。`conf/operators.yaml` 的 `ops` 仅登记交付父算子，其他 API 的元数据保存在 `manual_ops`，供本地显式测试使用。
 
 FlagSparse 提供官方 optest 所需的 `vendor_name` 和 `device` 运行时属性。官方 CLI 还依赖 optest 自身的库识别名单。使用尚未登记 `flagsparse` 的 optest 版本时，可通过上述 `tools.run_optest` 入口完成库注册并运行普通性能测试。
 
-**105 项交付测试**直接读取 `conf/operators.yaml` 的 `delivery_variants`。每个父算子执行一次精度和性能测试，`summary.json` 按完整变体 ID 出结果，`parent_summary.json` 和父算子目录保留原始结果及日志。
+**96 项交付测试**直接读取 `conf/operators.yaml` 的 `delivery_variants`。每个父算子执行一次精度和性能测试，`summary.json` 按完整变体 ID 出结果，`parent_summary.json` 和父算子目录保留原始结果及日志。
 
 ```bash
 python -m tools.run_optest --delivery --gpus 0 --quick --dump-output \

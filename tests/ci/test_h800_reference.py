@@ -451,30 +451,25 @@ def test_every_delivery_operator_has_a_usable_library_time_column(bundled):
         assert usable, f"{op}: no row carries a vendor-library time ({fields})"
 
 
-def test_the_bundled_variants_are_a_subset_of_the_delivery_variants(bundled):
-    """The 40 batch-3 delivery variants have no H800 run yet -- that is expected.
-
-    `conf/h800_reference.json` only has real H800 wall times for variants someone
-    has actually run there; fabricating numbers for the rest is not an option. Once
-    a variant gets measured on H800, its id lands in the bundle and this still
-    holds.
-    """
+def test_the_bundled_variants_cover_the_current_delivery_variants(bundled):
+    """The historical H800 run also retains the nine former delivery variants."""
     delivery_ids = {v["id"] for v in load_delivery_variants()}
-    assert set(bundled["variants"]) <= delivery_ids
+    assert delivery_ids <= set(bundled["variants"])
 
 
 # The bundle is the 2026-10-14 H800 run of the first 65 registry variants
 # (conf/h800_reference.json's "reference" block), with the 40 batch-3 variants
 # added from the 2026-11-03 run ("reference.supplement"); the 65 were left
-# untouched. Pinned to the registry on purpose: a regenerated bundle that lost a
-# variant must fail here, not shrink silently.
+# untouched. Pin the historical run count so removed delivery variants retain
+# their measured reference data.
 H800_BASE_VARIANT_COUNT = 65
 H800_RUN_VARIANT_COUNT = 105
 
 
 def test_the_bundled_variants_are_the_registry_as_run_on_h800(bundled):
     delivery_ids = [v["id"] for v in load_delivery_variants()]
-    assert set(bundled["variants"]) == set(delivery_ids[:H800_RUN_VARIANT_COUNT])
+    assert len(bundled["variants"]) == H800_RUN_VARIANT_COUNT
+    assert set(delivery_ids) <= set(bundled["variants"])
 
 
 def test_the_supplement_adds_only_the_variants_after_the_base_run(bundled):
@@ -485,7 +480,7 @@ def test_the_supplement_adds_only_the_variants_after_the_base_run(bundled):
     # base rows stay and only the variant summary comes from the supplement run.
     new_ids = supplement["variants"] + supplement["summary_only"]
     assert set(new_ids) == set(
-        delivery_ids[H800_BASE_VARIANT_COUNT:H800_RUN_VARIANT_COUNT]
+        delivery_ids[-(H800_RUN_VARIANT_COUNT - H800_BASE_VARIANT_COUNT) :]
     )
     assert len(new_ids) == H800_RUN_VARIANT_COUNT - H800_BASE_VARIANT_COUNT
     assert sorted(supplement["summary_only"]) == [

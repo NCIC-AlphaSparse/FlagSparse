@@ -5,9 +5,9 @@
 ## 1. 验证目标
 
 - 中央 CI 直接调用 `pytest benchmark/ -m <operator> --level core --record json --output <file>` 时，能够收集算子用例、执行真实计时并写入对应的算子 ID。
-- 普通模式仅覆盖 `conf/operators.yaml` 的 105 项交付所对应的 15 个父算子。存在本机性能基线的算子应提供有效的实测时延和加速比。
+- 普通模式仅覆盖 `conf/operators.yaml` 的 96 项交付所对应的 15 个父算子。存在本机性能基线的算子应提供有效的实测时延和加速比。
 - 中央 optest 从 `ops` 获取交付父算子。非交付 API 的元数据保存在 `manual_ops`，用于显式本地测试。
-- 核对原有 Gather、CSR SpMV、CSR SpMM 的同规格性能，以及 105 个 Delivery 变体的合并前后回归情况。
+- 核对原有 Gather、CSR SpMV、CSR SpMM 的同规格性能，以及 当前 96 个 Delivery 变体的合并前后回归情况。
 - 厂商或 PyTorch 基线不可用时，记录真实的缺测原因。编译失败、数值错误、超时和基线缺失需要分别记录。
 
 本次改造前的 FlagSparse 基准版本为 `ba3ba7d`（`metax update`）。待测版本使用包含本次 optest 改造的代码，记录它的 commit ID。如使用未提交补丁，也请保存补丁。
@@ -104,9 +104,19 @@ python -m pytest benchmark/ -m scatter --level core --record json \
 python -m pytest benchmark/ --level core --record json \
   --output "$RESULT_ROOT/core.json" \
   --basetemp "$RESULT_ROOT/core_tmp" |& tee "$RESULT_ROOT/core.log"
+
+# The MUSA core tests use C API against muSPARSE for 14 mapped FP32/NON cases.
+# SELL SpMV lacks an FP32 muSPARSE baseline, so this enables H800 scaling
+# for that remaining core case.
+export FLAGSPARSE_OPTEST_SCALED_BASELINE='{"reference":"conf/h800_reference.json","card":"musa-s5000","reference_peaks":"h800-sxm"}'
+python -m pytest benchmark/ --level core --record json \
+  --output "$RESULT_ROOT/core_h800.json" \
+  --basetemp "$RESULT_ROOT/core_h800_tmp" |& tee "$RESULT_ROOT/core_h800.log"
 ```
 
-当前 core 配置主要使用 FP32、int32 和 NON 单规格。Gather、Scatter 等使用合成输入，CSR SpMV/SpMM 继续使用 `wave.mtx`，大部分新增矩阵算子使用确定性的 512 × 512、4096 非零元矩阵。普通入口的 warmup 为 5，iters 为 20。
+自 2026-12-23 起，交付清单移除 Gather/Scatter 的 f64、c64，以及 CSR/COO SpMV、CSR/COO SpMM 和 CSR SDDMM 的 f64 原始规格，调整为 96 项。旧 105 项实测结果保留为历史记录。
+
+普通 core 配置主要使用 FP32、int32 和 NON 单规格，非 MUSA 后端继续使用各自的 Python 基准路径。MUSA core 对 14 个父算子选择对应的 C API FP32/NON 变体与 muSPARSE 比较，单算子 marker 仅执行选中的 C API 变体。SpMM 使用 C API 的 N=8 配置，SDDMM 使用 K=16 和 K=64，GEMVI 使用 C API 的四种矩阵形状。SpMV SELL 的 FP32 C API 变体缺少 muSPARSE 基线，启用 H800 折算时使用 wave.mtx 做 Python/H800 对比；不启用时该项会跳过。结果中的 C API speedup 与 SELL 的 H800 speedup 均在各自实际计时配置下解释。
 
 各后端的真实性能路由能力不同。CUDA、ROCm、MACA、MUSA、Iluvatar 使用各自的通用或厂商基准脚本；Ascend 当前有 15 个已配置的测量路由，XPU 有 7 个 PyTorch 基线路由，GCU 当前走能力探测策略。实际通过数量取决于本机支持的算子与有效性能基线，未配置测量路由的标准性能用例会明确跳过。
 
@@ -209,7 +219,7 @@ run_core_ab "$AFTER_ROOT" after-3
 
 变动百分比计算为 `(after_latency / before_latency - 1) * 100%`，正值表示实际耗时增加。
 
-## 5. 105 个 Delivery 变体回归测试
+## 5. 96 个 Delivery 变体回归测试
 
 建议先使用相同的单矩阵 `wave.mtx` 进行 A/B 验证。以下创建包含该矩阵的临时目录，可兼容 MUSA 的 C API runner。两版都使用同一目录。
 
@@ -258,7 +268,7 @@ run_delivery_perf_ab "$BEFORE_ROOT" before
 run_delivery_perf_ab "$AFTER_ROOT" after
 ```
 
-完整交付 wrapper 的 `summary.json` 应包含 105 个变体 ID，并附带 `parent_summary.json`、性能结果和日志。性能单阶段的 `benchmark.json` 按 15 个交付父算子记录，`phase/` 下包含用于变体投影的完整记录。
+完整交付 wrapper 的 `summary.json` 应包含 96 个变体 ID，并附带 `parent_summary.json`、性能结果和日志。性能单阶段的 `benchmark.json` 按 15 个交付父算子记录，`phase/` 下包含用于变体投影的完整记录。
 
 比较交付 summary 中相同变体 ID、dtype、shape 的 `gems`（FlagSparse 时延）、`base`（参考时延）和 `speedup`。如果有缺测或基线来源发生变化，请单独列出。以下脚本可导出完整交付的同 case 对比 CSV。
 
@@ -361,7 +371,7 @@ NVIDIA RTX 5090，PyTorch 2.9.0+cu128，Triton 3.6.0。本次改造前为 `ba3ba
 | 普通性能 Passed / Skipped / Failed / NotFound 数量 | |
 | 是否仅注册 15 个交付父算子 | |
 | 原有三个 core 用例时延前后对比 | |
-| Delivery 前后通过数量（共 105 项） | |
+| Delivery 前后通过数量（当前 96 项） | |
 | 对齐测量数量、延迟变化、重复测试结果 | |
 | 基线缺失或折算情况 | |
 | 待处理问题及对应日志路径 | |
