@@ -10,6 +10,7 @@ MAX_PRODUCTS = 128 * 1024 * 1024
 MAX_PROGRAMS = 65535
 NATIVE_NUMERIC_THRESHOLD = 4096
 MIN_PADDED_PRODUCTS = 65536
+MAX_FLAT_PRODUCTS = 65536
 
 
 @triton.jit
@@ -130,8 +131,8 @@ def _unique_wide_row(
 @triton.jit
 def _finalize_rows(
     row_pointer, rows, unique_columns, unique_starts, product_pointer, output_pointer, output_columns,
-    product_destination, N_ROWS,
-    TILE_ROWS: tl.constexpr, BLOCK: tl.constexpr, LANES: tl.constexpr,
+    product_rank, product_destination, N_ROWS,
+    TILE_ROWS: tl.constexpr, LANES: tl.constexpr, NATIVE: tl.constexpr,
 ):
     row_offsets = tl.program_id(0) * TILE_ROWS + tl.arange(0, TILE_ROWS)
     selected_rows = tl.minimum(row_offsets, N_ROWS - 1)
@@ -145,12 +146,13 @@ def _finalize_rows(
     unique = tl.load(unique_columns + base[:, None] + lane[None, :], output_valid, 0)
     tl.store(output_columns + output_start[:, None] + lane[None, :], unique, output_valid)
     position = base[:, None] + lane[None, :]
-    product_start = tl.load(unique_starts + position, output_valid, 0)
-    tl.store(product_pointer + output_start[:, None] + lane[None, :], product_start, output_valid)
-    product_valid = (row_offsets[:, None] < N_ROWS) & (lane[None, :] < (end - base)[:, None])
-    destination = tl.load(product_destination + base[:, None] + lane[None, :], product_valid, 0)
-    tl.store(product_destination + base[:, None] + lane[None, :],
-             output_start[:, None] + destination, product_valid)
+    if NATIVE:
+        product_valid = (row_offsets[:, None] < N_ROWS) & (lane[None, :] < (end - base)[:, None])
+        rank = tl.load(product_rank + position, product_valid, 0)
+        tl.store(product_destination + position, output_start[:, None] + rank, product_valid)
+    else:
+        product_start = tl.load(unique_starts + position, output_valid, 0)
+        tl.store(product_pointer + output_start[:, None] + lane[None, :], product_start, output_valid)
 
 
 @triton.jit
@@ -244,21 +246,40 @@ def prepare_structure(a_columns, a_pointer, b_pointer):
                 total=total, search_steps=max_degree.bit_length(), search_block=triton.next_power_of_2(max(1, max_degree)))
 
 
-def prepare_symbolic(prepared):
+def _prepare_flat_native(prepared):
+    """Build the destination map from sorted CSR keys without scatter writes."""
+    from ._spgemm_symbolic import build_symbolic
+
+    plan = prepared.ascend_plan
+    left, right, product_pointer, columns, pointer, _ = build_symbolic(
+        prepared, MAX_FLAT_PRODUCTS,
+    )
+    destination = torch.repeat_interleave(
+        torch.arange(columns.numel(), dtype=torch.int32, device=columns.device),
+        product_pointer.diff(), output_size=plan['total'],
+    )
+    plan.update(product_a=left, product_b=right, product_destination=destination,
+                output_columns=columns, output_pointer=pointer)
+
+
+def prepare_symbolic(prepared, *, reusable=True):
     plan = prepared.ascend_plan
     if plan['total'] >= MIN_PADDED_PRODUCTS:
         from ._spgemm_ascend_padded import prepare
 
-        padded = prepare(prepared)
+        padded = prepare(prepared, reusable=reusable)
         if padded is not None:
             plan.update(padded=padded, output_columns=padded['columns'], output_pointer=padded['pointer'])
             return
+    if NATIVE_NUMERIC_THRESHOLD <= plan['total'] <= MAX_FLAT_PRODUCTS:
+        _prepare_flat_native(prepared)
+        return
     device = prepared.a_data.device
     unique_columns = torch.empty(plan["total"], dtype=torch.int32, device=device)
     counts = torch.zeros(prepared.n_rows, dtype=torch.int64, device=device)
     product_a = torch.empty(plan["total"], dtype=torch.int32, device=device)
     product_b = torch.empty_like(product_a)
-    product_destination = torch.empty_like(product_a)
+    product_rank = torch.empty_like(product_a)
     unique_starts = torch.empty_like(product_a)
     source_a = torch.empty_like(product_a)
     source_b = torch.empty_like(product_a)
@@ -275,12 +296,12 @@ def prepare_symbolic(prepared):
         if block >= 2048:
             _unique_wide_row[(rows.numel(),)](
                 plan["row_pointer"], rows, sorted_columns, sorted_positions,
-                unique_columns, counts, unique_starts, source_a, source_b, product_a, product_b, product_destination, block,
+                unique_columns, counts, unique_starts, source_a, source_b, product_a, product_b, product_rank, block,
             )
         else:
             _unique_rows[(triton.cdiv(rows.numel(), tile_rows),)](
                 plan["row_pointer"], rows, sorted_columns, sorted_positions,
-                unique_columns, counts, unique_starts, source_a, source_b, product_a, product_b, product_destination,
+                unique_columns, counts, unique_starts, source_a, source_b, product_a, product_b, product_rank,
                 rows.numel(), tile_rows, block,
             )
         scratch_buffers.append((expanded_columns, sorted_columns, sorted_positions))
@@ -290,18 +311,22 @@ def prepare_symbolic(prepared):
     output_nnz = int(output_pointer[-1].item())
     scratch_buffers.clear()
     output_columns = torch.empty(output_nnz, dtype=torch.int32, device=device)
-    product_pointer = torch.empty(output_nnz + 1, dtype=torch.int32, device=device)
-    product_pointer[-1] = plan["total"]
+    native = plan["total"] >= NATIVE_NUMERIC_THRESHOLD
+    product_destination = torch.empty_like(product_rank) if native else None
+    product_pointer = None if native else torch.empty(output_nnz + 1, dtype=torch.int32, device=device)
+    if product_pointer is not None:
+        product_pointer[-1] = plan["total"]
     for rows, block, tile_rows in plan["groups"]:
         lanes = min(block, 256)
         _finalize_rows[(triton.cdiv(rows.numel(), tile_rows), triton.cdiv(block, lanes))](
             plan["row_pointer"], rows, unique_columns, unique_starts, product_pointer, output_pointer, output_columns,
-            product_destination, rows.numel(), tile_rows, block, lanes,
+            product_rank, product_rank if product_destination is None else product_destination,
+            rows.numel(), tile_rows, lanes, native, multibuffer=False,
         )
-    multiplicity = product_pointer[1:] - product_pointer[:-1]
     numeric_groups = []
     lower, block = 0, 1
-    maximum = int(multiplicity.max().item()) if output_nnz and plan["total"] < NATIVE_NUMERIC_THRESHOLD else 0
+    multiplicity = product_pointer[1:] - product_pointer[:-1] if product_pointer is not None else None
+    maximum = int(multiplicity.max().item()) if output_nnz and multiplicity is not None else 0
     while lower < maximum:
         outputs = torch.nonzero((multiplicity > lower) & (multiplicity <= block), as_tuple=False).flatten().to(torch.int32)
         tile_rows = max(2, min(512, 1024 // block))
@@ -311,7 +336,7 @@ def prepare_symbolic(prepared):
         lower, block = block, block * 2
     torch.npu.current_stream(device).synchronize()
     plan.update(product_a=product_a, product_b=product_b, product_pointer=product_pointer,
-                product_destination=product_destination if plan["total"] >= NATIVE_NUMERIC_THRESHOLD else None,
+                product_destination=product_destination,
                 numeric_groups=numeric_groups,
                 output_columns=output_columns, output_pointer=output_pointer)
 
@@ -342,32 +367,61 @@ def _segmented_values(prepared):
     return output_values
 
 
-def _native_values(prepared):
-    plan = prepared.ascend_plan
-    complex_values = prepared.a_data.dtype.is_complex
-    first = torch.view_as_real(prepared.a_data) if complex_values else prepared.a_data
-    second = torch.view_as_real(prepared.b_data) if complex_values else prepared.b_data
-    first = torch.index_select(first, 0, plan["product_a"])
-    second = torch.index_select(second, 0, plan["product_b"])
-    if complex_values:
-        products = torch.stack((first[:, 0] * second[:, 0] - first[:, 1] * second[:, 1],
-                                first[:, 0] * second[:, 1] + first[:, 1] * second[:, 0]), dim=1)
-        values = torch.zeros((plan["output_columns"].numel(), 2), dtype=torch.float32, device=first.device)
+@triton.jit
+def _atomic_products(first, second, product_a, product_b, destinations, output, total, offset,
+                     BLOCK: tl.constexpr, COMPLEX: tl.constexpr):
+    lanes = offset + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = lanes < total
+    left = tl.load(product_a + lanes, valid, 0).to(tl.int32)
+    right = tl.load(product_b + lanes, valid, 0).to(tl.int32)
+    dest = tl.load(destinations + lanes, valid, 0).to(tl.int32)
+    if COMPLEX:
+        left_re = tl.load(first + left * 2, valid, 0)
+        left_im = tl.load(first + left * 2 + 1, valid, 0)
+        right_re = tl.load(second + right * 2, valid, 0)
+        right_im = tl.load(second + right * 2 + 1, valid, 0)
+        tl.atomic_add(output + dest * 2, left_re * right_re - left_im * right_im, valid, sem="relaxed")
+        tl.atomic_add(output + dest * 2 + 1, left_re * right_im + left_im * right_re, valid, sem="relaxed")
     else:
-        products = first * second
-        values = torch.zeros(plan["output_columns"].numel(), dtype=first.dtype, device=first.device)
-    values.index_add_(0, plan["product_destination"], products)
-    return torch.view_as_complex(values) if complex_values else values
+        value = tl.load(first + left, valid, 0) * tl.load(second + right, valid, 0)
+        tl.atomic_add(output + dest, value, valid, sem="relaxed")
 
 
-def compute(prepared):
+def _flat_triton_values(prepared):
+    from ._ascend_spmx import _zero
+
+    plan = prepared.ascend_plan
+    first, second = prepared.a_data, prepared.b_data
+    values = torch.empty(plan["output_columns"].numel(), dtype=first.dtype, device=first.device)
+    complex_values = first.is_complex()
+    output = values
+    if complex_values:
+        first = torch.view_as_real(first.resolve_conj())
+        second = torch.view_as_real(second.resolve_conj())
+        output = torch.view_as_real(values)
+    block = 128
+    chunk = block * MAX_PROGRAMS
+    size = output.numel()
+    for offset in range(0, size, chunk):
+        _zero[(triton.cdiv(min(chunk, size - offset), block),)](output, size, offset, BLOCK=block)
+    total = plan["total"]
+    for offset in range(0, total, chunk):
+        _atomic_products[(triton.cdiv(min(chunk, total - offset), block),)](
+            first, second, plan["product_a"], plan["product_b"], plan["product_destination"],
+            output, total, offset, BLOCK=block, COMPLEX=complex_values,
+        )
+    return values
+
+
+def compute(prepared, *, copy_structure=True):
     plan = prepared.ascend_plan
     if 'padded' in plan:
         from ._spgemm_ascend_padded import compute as compute_padded
 
-        return compute_padded(prepared, plan['padded'])
-    output_values = _native_values(prepared) if plan["product_destination"] is not None else _segmented_values(prepared)
-    output_columns = plan["output_columns"].clone()
-    output_pointer = plan["output_pointer"].clone()
+        return compute_padded(prepared, plan['padded'], copy_structure=copy_structure)
+    output_values = _flat_triton_values(prepared) if plan["product_destination"] is not None else _segmented_values(prepared)
+    output_columns, output_pointer = plan["output_columns"], plan["output_pointer"]
+    if copy_structure:
+        output_columns, output_pointer = output_columns.clone(), output_pointer.clone()
     torch.npu.current_stream(prepared.a_data.device).synchronize()
     return output_values, output_columns, output_pointer

@@ -74,16 +74,27 @@ def _refresh_ascend_csr_state(prepared):
     if state is not None and state["versions"] == versions:
         return state
     if state is None or state["versions"][1:] != versions[1:]:
+        row_lengths = prepared.kernel_indptr[1:] - prepared.kernel_indptr[:-1]
+        max_row_nnz = int(row_lengths.max().item()) if prepared.n_rows else 0
+        prepared.row_lengths = row_lengths
+        prepared.max_row_nnz = max_row_nnz
         state = {
             "rows": _ascend_csr_row_ids(prepared.kernel_indptr, prepared.n_rows, cache=False),
             "cols": prepared.kernel_indices.to(torch.int64).contiguous(),
             "rhs": None,
+            "max_row_nnz": max_row_nnz,
         }
         prepared.ascend_state = state
     compute = torch.float32 if prepared.data.dtype in (torch.float16, torch.bfloat16) else prepared.data.dtype
     state["values"] = prepared.data.to(compute).contiguous()
     state["versions"] = versions
     return state
+
+
+def _triton_ascend_spmv_csr_short(prepared, x, out=None):
+    from ._spmv_csr_ascend_tle import run_short_fp32
+
+    return run_short_fp32(prepared, x, out=out)
 
 
 SPMV_OP_NON = 0
@@ -2455,9 +2466,8 @@ def flagsparse_spmv_csr(
     ):
         raise ValueError("transpose conflicts with op")
 
-    # Ascend 910B Triton currently fails lowering the segmented-scan kernel.
-    # Use an equivalent torch_npu index_add implementation only for Ascend;
-    # CUDA/ROCm/MetaX/MUSA retain the existing Triton path below.
+    # The Ascend segmented-scan lowering is unavailable; short f32 rows use a
+    # TLE-DSA row-tiled kernel, while other cases retain the torch_npu fallback.
     if _is_ascend_runtime():
         if requested in SPMV_CSR_NEW_ALGORITHMS:
             raise NotImplementedError(f"CSR SpMV {requested} has no Ascend profile")
@@ -2487,7 +2497,100 @@ def flagsparse_spmv_csr(
                 raise ValueError("invalid CSR dimensions")
             if x.numel() != (n_rows if _spmv_op_transposes(op_code) else n_cols):
                 raise ValueError("x shape does not match CSR operation")
+        from . import _ascend_spmx
+
         state = _refresh_ascend_csr_state(prepared) if prepared is not None else None
+        use_tle_short = (
+            prepared is not None
+            and data.dtype == torch.float32
+            and op_code == SPMV_OP_NON
+            and indices.dtype == torch.int32
+            and data.numel() > 0
+            and data.numel() < 2**31
+            and x.stride(0) == 1 and not x.is_neg() and not data.is_neg()
+            and (out is None or (out.stride(0) == 1 and not out.is_neg()))
+            and _ascend_spmx.fits_narrow(data, x, n_rows, indices, indptr)
+            and state["max_row_nnz"] <= 256
+        )
+        if use_tle_short:
+            _spmv_check_output(out, prepared, x)
+            timed = bool(return_time or return_meta)
+            if timed:
+                _ACCEL.synchronize()
+            t0 = time.perf_counter()
+            y = _triton_ascend_spmv_csr_short(prepared, x, out=out)
+            if timed:
+                _ACCEL.synchronize()
+                elapsed = (time.perf_counter() - t0) * 1000.0
+            else:
+                elapsed = None
+            if return_meta:
+                meta = {
+                    "route": "ascend_tle_short_fp32",
+                    "symbolic_ms": 0.0 if timed else None,
+                    "compute_ms": elapsed,
+                    "op_total_ms": elapsed,
+                }
+                return (y, elapsed, meta) if return_time else (y, meta)
+            return (y, elapsed) if return_time else y
+        transposed = _spmv_op_transposes(op_code)
+        n_out = n_cols if transposed else n_rows
+        use_complex_rows = (
+            not transposed and data.dtype == torch.complex64
+            and _ascend_spmx.can_run(data, x, n_out)
+            and _ascend_spmx.fits_narrow(data, x, n_out, indices, indptr)
+        )
+        use_mixed_rows = False
+        if (
+            data.dtype in (torch.float16, torch.bfloat16, torch.int8)
+            and (data.dtype == x.dtype or x.dtype == torch.float32)
+        ) or data.dtype == x.dtype == torch.float32:
+            from . import _ascend_mixed
+
+            acc_dtype = torch.int32 if data.dtype == torch.int8 else torch.float32
+            use_mixed_rows = _ascend_mixed.can_run(data, x, n_out, acc_dtype, indices, indptr)
+        use_mixed_scatter = (not use_mixed_rows and data.dtype == x.dtype
+                             and data.dtype in (torch.float16, torch.bfloat16)
+                             and _ascend_mixed.can_run(data, x, n_out, torch.float32, indices, indptr,
+                                                       allow_negative=True, allow_wide=True))
+        if use_mixed_rows or use_mixed_scatter or _ascend_spmx.can_run(data, x, n_out, allow_negative=True):
+            timed = bool(return_time or return_meta)
+            if timed:
+                _ACCEL.synchronize()
+                start = time.perf_counter()
+            if use_complex_rows:
+                from . import _ascend_spmm_rows
+
+                y = _ascend_spmm_rows.run_rows(
+                    data, indices, indptr, x.unsqueeze(1), n_out,
+                ).squeeze(1)
+                if out is not None:
+                    out.copy_(y)
+                    y = out
+            elif use_mixed_rows:
+                result_dtype = torch.int32 if data.dtype == torch.int8 else data.dtype
+                acc_dtype = torch.int32 if data.dtype == torch.int8 else torch.float32
+                y = _ascend_mixed.compressed(
+                    data, indices, indptr, x, (n_rows, n_cols), transpose=transposed,
+                    acc_dtype=acc_dtype, result_dtype=result_dtype, fast_spmv=True,
+                )
+                y = _mixed_spmx._finish(y, out, None, False)
+            else:
+                y = _ascend_spmx.run(
+                    data, indptr, indices, x, n_out, major_size=n_rows,
+                    major_ids=state["rows"] if state is not None else None,
+                    swap=transposed, conjugate=op_code == SPMV_OP_CONJ_TRANS, out=out,
+                )
+            if timed:
+                _ACCEL.synchronize()
+            elapsed = (time.perf_counter() - start) * 1000.0 if timed else None
+            if return_meta:
+                route = "ascend_mixed_rows" if use_mixed_rows else "ascend_triton_scatter"
+                meta = {"route": "ascend_complex_rows" if use_complex_rows else route,
+                        "symbolic_ms": 0.0,
+                        "compute_ms": elapsed, "op_total_ms": elapsed}
+                return (y, elapsed, meta) if return_time else (y, meta)
+            return (y, elapsed) if return_time else y
         row_ids = state["rows"] if state is not None else _ascend_csr_row_ids(indptr, n_rows)
         cols = state["cols"] if state is not None else indices.to(torch.int64).contiguous()
 
@@ -2706,7 +2809,6 @@ def flagsparse_spmv_coo_tocsr(
             )
         return flagsparse_spmv_csr(
             x=x,
-            shape=shape,
             block_nnz=block_nnz,
             max_segments=max_segments,
             out=out,

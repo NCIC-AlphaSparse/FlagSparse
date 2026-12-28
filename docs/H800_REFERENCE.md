@@ -16,9 +16,11 @@
 **只用于没有任何基线的行**：目标卡上有厂商库（hipSPARSE、muSPARSE……）或 PyTorch 时间的行一律用实测基线，不会被折算覆盖。没有厂商 / PyTorch 基线的行，用这里的 **H800 上 cuSPARSE 的时间**做基线：
 
 ```
-h800_scaled_ms = T_cuSPARSE@H800 × P_H800 / P_目标卡      (P = 实测显存带宽)
+h800_scaled_ms = T_cuSPARSE@H800 × P_H800 / P_目标卡      (910B 使用公布峰值，不是实测带宽)
 speedup        = h800_scaled_ms / T_FlagSparse@目标卡     (1.0 = 与折算后的 cuSPARSE 一样快，≥0.8 合格)
 ```
+
+**Ascend SpGEMM**：没有可用的本机基线时，H800 折算就是交付门槛。每个 dtype 分别计算十个矩阵的折算加速比，再取算术平均，≥ 0.8× 才达标。带宽模型并非本机实测，但不因此豁免验收。
 
 ```bash
 # 不用再找目录：不带值即用本仓库自带的文件

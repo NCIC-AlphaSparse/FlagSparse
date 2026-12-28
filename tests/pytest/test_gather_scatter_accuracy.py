@@ -104,6 +104,24 @@ def test_gather_matches_indexing(dense_size, nnz, dtype_name, dtype, index_dtype
     assert torch.equal(ref, got.to(ref.device))
 
 
+# A skipped dtype case also marks its delivery variant as skipped.
+if gather_scatter_ops._is_ascend_runtime():
+    @pytest.mark.gather
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.complex64])
+    @pytest.mark.parametrize("index_dtype", INDEX_DTYPES, ids=INDEX_DTYPE_IDS)
+    def test_ascend_gather_large_random_indices(dtype, index_dtype):
+        device = accelerator_device()
+        dense = _build_random_values(180019, dtype, "cpu")
+        indices = torch.randint(dense.numel(), (131111,), dtype=index_dtype)
+        source, index = dense.to(device), indices.to(device)
+        expected = dense[indices.to(torch.int64)]
+        assert torch.equal(flagsparse_gather(source, index).cpu(), expected)
+
+        out = torch.full((indices.numel(),), float("nan"), device=device, dtype=dtype)
+        flagsparse_gather(source, index, out=out)
+        assert torch.equal(out.cpu(), expected)
+
+
 @pytest.mark.gather
 @pytest.mark.parametrize("index_dtype", INDEX_DTYPES, ids=INDEX_DTYPE_IDS)
 def test_gather_complex128_matches_indexing(index_dtype):
@@ -152,6 +170,7 @@ def test_scatter_matches_index_copy(
 
 
 @pytest.mark.scatter
+@pytest.mark.skipif(gather_scatter_ops._is_ascend_runtime(), reason="tests the generic scatter launcher")
 def test_scatter_int64_auto_fallback_to_int32(monkeypatch):
     device = accelerator_device()
     dense_size = 257
@@ -198,6 +217,7 @@ def test_scatter_int64_auto_fallback_to_int32(monkeypatch):
 
 
 @pytest.mark.scatter
+@pytest.mark.skipif(gather_scatter_ops._is_ascend_runtime(), reason="tests the generic scatter launcher")
 def test_scatter_int64_strict_no_fallback(monkeypatch):
     device = accelerator_device()
     dense_size = 257

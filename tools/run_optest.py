@@ -18,6 +18,8 @@ import argparse
 import json
 import os
 import sys
+from contextlib import nullcontext
+from functools import wraps
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,6 +36,25 @@ _VENDOR_BACKENDS = {
     "enflame": "gcu",
     "iluvatar": "iluvatar",
 }
+
+
+def _ascend_probe_env_isolation(optest):
+    """Keep FlagGems probe imports from changing the Triton launch mode."""
+    probe = optest.probe_env
+    name = "TRITON_ALL_BLOCKS_PARALLEL"
+
+    @wraps(probe)
+    def probe_env():
+        requested = os.environ.get(name)
+        try:
+            return probe()
+        finally:
+            if requested is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = requested
+
+    return patch.object(optest, "probe_env", probe_env)
 
 
 def main():
@@ -114,9 +135,12 @@ def main():
     if flags.h800_reference:
         flags.h800_reference = str(Path(flags.h800_reference).resolve())
     runner._configure_scaled_baseline(parser, flags, {})
-    with patch.dict(
-        os.environ,
-        {"FLAGSPARSE_OPTEST_SCALED_BASELINE": json.dumps(runner._SCALED_BASELINE)},
+    with (
+        patch.dict(
+            os.environ,
+            {"FLAGSPARSE_OPTEST_SCALED_BASELINE": json.dumps(runner._SCALED_BASELINE)},
+        ),
+        _ascend_probe_env_isolation(run_tests) if backend == "ascend" else nullcontext(),
     ):
         if flags.delivery:
             from tools.optest_delivery import run_delivery

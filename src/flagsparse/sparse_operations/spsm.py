@@ -1630,6 +1630,14 @@ def _run_spsm_csr_core(
         raise ValueError("rhs first dim must equal n_rows")
     n_rhs = int(rhs.shape[1])
     if _use_spsm_ascend_dispatch():
+        if _is_ascend_runtime():
+            from . import _ascend_triangular
+
+            if _ascend_triangular.can_run(data, rhs, n_rows):
+                return _ascend_triangular.run(
+                    data, indices32, indptr, rhs, n_rows, alpha=_alpha_to_host_scalar(alpha),
+                    lower=lower, unit_diagonal=unit_diagonal,
+                )
         return SPSM_ASCEND_DISPATCH["spsm_csr"](
             data,
             indices32,

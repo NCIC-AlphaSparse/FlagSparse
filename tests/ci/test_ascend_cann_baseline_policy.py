@@ -188,7 +188,7 @@ def test_default_sell_and_spmm_delivery_paths_use_the_native_adapter():
     assert "baseline.prepare_spmm" in csc
     for operator in ("spmm_coo", "spmm_csr", "spmm_csc"):
         assert "--q4-variants" in runner.ASCEND_PERFORMANCE_COMMANDS[operator]
-    assert runner.ASCEND_PERFORMANCE_DTYPES["spmm_csr"] == "float32,float64"
+    assert runner.ASCEND_PERFORMANCE_DTYPES["spmm_csr"] == "float32"
     assert "spmm_csr_f16_int_non_non_row" in runner.ASCEND_Q4_VARIANTS["spmm_csr"]
     primary = (ROOT / "benchmark/benchmark_ascend.py").read_text()
     assert 'cann_operands=("csr", (data, indices, indptr), b)' in primary

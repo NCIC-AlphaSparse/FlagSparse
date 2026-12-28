@@ -22,6 +22,7 @@ import pytest
 import torch
 
 import flagsparse as fs
+from flagsparse.sparse_operations._common import _is_ascend_runtime
 from tests.pytest.accuracy_utils import (
     ACCELERATOR_REQUIRED,
     accelerator_available,
@@ -82,6 +83,138 @@ def test_gemvi_matches_dense_golden(dtype, op, layout, index_dtype):
     dense_x[idx] = _wide(x)
     opA = _wide(A) if op == "non" else _wide(A).t()
     _close(out, alpha * (opA @ dense_x) + beta * _wide(y), dtype)
+
+
+@pytest.mark.gemvi
+@pytest.mark.skipif(not _is_ascend_runtime(), reason="requires Ascend")
+def test_ascend_gemvi_contiguous_reduction_uses_only_stored_entries():
+    generator = torch.Generator().manual_seed(11)
+    device = accelerator_device()
+    matrix = torch.randn(259, 1025, generator=generator)
+    indices = torch.arange(257, dtype=torch.int64) % 131
+    values = torch.randn(257, generator=generator)
+    values[indices == 0] = 0
+    matrix[0, 0] = float("inf")
+    matrix[:, 345] = float("nan")
+    initial = torch.randn(518, generator=generator)
+    storage = initial.to(device)
+    out = storage[::2]
+    expected = 0.75 * (matrix[:, indices].double() @ values.double()) - 0.5 * initial[::2]
+    result = fs.flagsparse_gemvi(
+        matrix.to(device).t(), values.to(device), indices.to(device), out,
+        op="trans", alpha=0.75, beta=-0.5,
+    )
+    assert result is out
+    torch.testing.assert_close(out.cpu(), expected.float(), atol=2e-5, rtol=2e-5, equal_nan=True)
+    torch.testing.assert_close(storage[1::2].cpu(), initial[1::2], atol=0, rtol=0)
+
+
+@pytest.mark.gemvi
+@pytest.mark.skipif(not _is_ascend_runtime(), reason="requires Ascend")
+@pytest.mark.parametrize("n_in", [1031, 16401])
+def test_ascend_gemvi_real_row_buckets(n_in, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flagsparse.sparse_operations.gemvi")
+
+    def forbid(*args, **kwargs):
+        pytest.fail("expected the FP32 Triton row buckets")
+
+    monkeypatch.setattr(module, "_run_ascend_gemvi_tile", forbid)
+    monkeypatch.setattr(module, "_gemvi_real_kernel", forbid)
+    monkeypatch.setattr(module, "_torch_gemvi", forbid)
+    generator = torch.Generator().manual_seed(29)
+    device = accelerator_device()
+    matrix = torch.randn(259, n_in + 7, generator=generator)
+    indices = (torch.arange(273, dtype=torch.int32) % 31).roll(4)
+    indices[0] = n_in - 1
+    values = torch.randn(273, generator=generator)
+    values[indices == 0] = 0
+    matrix[0, 0] = float("inf")
+    matrix[:, 345] = float("nan")
+    if n_in > 8192:
+        matrix[:, 8192] = float("inf")
+    initial = torch.randn(518, generator=generator)
+    storage = initial.to(device)
+    output = storage[::2]
+    expected = 0.75 * (matrix[:, indices].double() @ values.double()) - 0.5 * initial[::2]
+    result = fs.flagsparse_gemvi(
+        matrix.to(device)[:, :n_in].t(), values.to(device), indices.to(device), output,
+        op="trans", alpha=0.75, beta=-0.5,
+    )
+    assert result is output
+    torch.testing.assert_close(output.cpu(), expected.float(), atol=2e-5, rtol=2e-5, equal_nan=True)
+    torch.testing.assert_close(storage[1::2].cpu(), initial[1::2], atol=0, rtol=0)
+
+
+@pytest.mark.gemvi
+@pytest.mark.skipif(not _is_ascend_runtime(), reason="requires Ascend")
+def test_ascend_gemvi_complex_tile_strided_conjugate_output():
+    generator = torch.Generator().manual_seed(13)
+    device = accelerator_device()
+    matrix = torch.randn(259, 37, generator=generator, dtype=torch.complex64).t().contiguous().t()
+    values = torch.randn(72, generator=generator, dtype=torch.complex64)
+    indices = torch.arange(36, dtype=torch.int64).roll(4)
+    initial = torch.randn(518, generator=generator, dtype=torch.complex64)
+    storage = initial.to(device)
+    out = storage[::2].conj()
+    alpha, beta = 0.5 + 0.25j, 0.25 - 0.75j
+    expected = alpha * (matrix[:, indices].conj().to(torch.complex128) @ values[::2].to(torch.complex128))
+    expected += beta * initial[::2].conj()
+    result = fs.flagsparse_gemvi(
+        matrix.to(device).conj(), values.to(device)[::2], indices.to(device), out, alpha=alpha, beta=beta,
+    )
+    assert result is out
+    torch.testing.assert_close(out.cpu(), expected.to(torch.complex64), atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(storage[1::2].cpu(), initial[1::2], atol=0, rtol=0)
+
+
+@pytest.mark.gemvi
+@pytest.mark.skipif(not _is_ascend_runtime(), reason="requires Ascend")
+@pytest.mark.parametrize("layout,n_in,nnz,op", [
+    ("col", 121, 79, "non"),
+    ("row", 1031, 79, "trans"),
+    ("row", 16401, 1105, "non"),
+])
+def test_ascend_gemvi_complex_contiguous_tiles(layout, n_in, nnz, op, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flagsparse.sparse_operations.gemvi")
+    if layout == "col" and not module._GEMVI_TLE:
+        pytest.skip("requires Ascend TLE")
+
+    def forbid(*args, **kwargs):
+        pytest.fail("expected the contiguous Complex64 path")
+
+    monkeypatch.setattr(module, "_ascend_gemvi_tile", forbid)
+    monkeypatch.setattr(module, "_gemvi_complex_kernel", forbid)
+    monkeypatch.setattr(module, "_torch_gemvi", forbid)
+    generator = torch.Generator().manual_seed(43)
+    device = accelerator_device()
+    dtype = torch.complex64
+    if layout == "col":
+        matrix = torch.randn(n_in, 264, dtype=dtype, generator=generator).t()[:259]
+    else:
+        matrix = torch.randn(259, n_in, dtype=dtype, generator=generator)
+    values = torch.randn(nnz * 2, dtype=dtype, generator=generator)
+    indices = torch.arange(nnz, dtype=torch.int64) % 31
+    indices[-1] = n_in - 1
+    initial = torch.randn(518, dtype=dtype, generator=generator)
+    storage = initial.to(device)
+    output = storage[::2].conj()
+    alpha, beta = 0.625 - 0.25j, -0.75 + 0.25j
+    host_matrix = matrix.conj() if layout == "row" else matrix
+    host_values = values[::2]
+    expected = alpha * (host_matrix[:, indices].to(torch.complex128) @ host_values.to(torch.complex128))
+    expected += beta * initial[::2].conj()
+    matrix_device = (matrix.t() if op == "trans" else matrix).to(device)
+    if layout == "row":
+        matrix_device = matrix_device.conj()
+    result = fs.flagsparse_gemvi(matrix_device, values.to(device)[::2], indices.to(device), output,
+                                op=op, alpha=alpha, beta=beta)
+    assert result is output
+    torch.testing.assert_close(output.cpu(), expected.to(dtype), atol=5e-5, rtol=3e-5)
+    torch.testing.assert_close(storage[1::2].cpu(), initial[1::2], atol=0, rtol=0)
 
 
 @pytest.mark.gemvi

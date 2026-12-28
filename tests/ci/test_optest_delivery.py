@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
         ("spmm_coo", "performance", False, False),
         ("spmm_csr", "performance", True, True),
         ("sddmm_csr", "performance", True, True),
+        ("scatter", "performance", True, True),
+        ("geam_csr", "performance", True, True),
         ("spmm_csr", "accuracy", True, False),
         ("spmm_csr", "performance", False, False),
         ("spgemm_csr", "performance", True, False),
@@ -69,8 +71,9 @@ def test_optest_ascend_benchmark_timeout(
         ((None, True), ("PASS", False), "TIMEOUT"),
         ((None, True), (None, True), "TIMEOUT"),
         (("FAIL", False), ("PASS", False), "FAIL"),
+        (("ERROR", False), ("PASS", False), "FAIL"),
     ],
-    ids=["checkpoint", "stale-checkpoint", "all-timeout", "failed-row"],
+    ids=["checkpoint", "stale-checkpoint", "all-timeout", "failed-row", "error-row"],
 )
 def test_ascend_coo_matrix_results(
     tmp_path, monkeypatch, first_case, second_case, expected_status
@@ -179,6 +182,27 @@ def test_ascend_coo_single_input_timeout(tmp_path, monkeypatch, has_checkpoint):
     assert [row["triton_ms"] for row in result.get("records", [])] == (
         ["1"] if has_checkpoint else []
     )
+
+
+def test_optest_ascend_delivery_preserves_benchmark_artifacts(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLAGSPARSE_BACKEND", "ascend")
+    delivery_dir = tmp_path / "delivery"
+    delivery_dir.mkdir()
+    csv_file = tmp_path / "source.csv"
+    csv_file.write_text("matrix,status\nfirst.mtx,ERROR\n", encoding="utf-8")
+    stderr = tmp_path / "source.stderr"
+    stderr.write_text("ACL stream synchronization failed", encoding="utf-8")
+    (delivery_dir / "scatter.json").write_text(
+        json.dumps({"data_path": str(csv_file), "stderr_log_path": str(stderr)}),
+        encoding="utf-8",
+    )
+    output = tmp_path / "output"
+    parents = {"scatter": {"accuracy": {}, "performance": {}}}
+    [result] = optest_delivery._read_parent_results(output, parents, delivery_dir)
+    performance = result["performance"]
+    assert Path(performance["data_path"]).read_text() == csv_file.read_text()
+    assert Path(performance["stderr_log_path"]).read_text() == stderr.read_text()
+    assert Path(performance["data_path"]).parent == output / "scatter"
 
 
 def test_optest_delivery_reports_parent_timeout(tmp_path):
@@ -332,16 +356,14 @@ run_subprocess([sys.executable, "-c", *sys.argv[1:]], project_root=Path.cwd(),
 @pytest.fixture
 def optest_runtime(monkeypatch):
     operations = ModuleType("flagsparse.sparse_operations")
-    operations._common = SimpleNamespace(
-        _backend_name=lambda: "iluvatar",
-        _accel_fallback_reason=lambda: None,
-        _accel_device_type=lambda: "cuda",
-        _accel_module=lambda: SimpleNamespace(is_available=lambda: True),
-    )
+    runtime = ModuleType(f"{operations.__name__}._common")
+    runtime._backend_name = lambda: "iluvatar"
+    runtime._accel_fallback_reason = lambda: None
+    runtime._accel_device_type = lambda: "cuda"
+    runtime._accel_module = lambda: SimpleNamespace(is_available=lambda: True)
+    operations._common = runtime
     monkeypatch.setitem(sys.modules, operations.__name__, operations)
-    monkeypatch.setitem(
-        sys.modules, operations.__name__ + "._common", operations._common
-    )
+    monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
 
 
 def test_core_benchmark_skips_the_runtime_fallback(
@@ -358,6 +380,28 @@ def test_core_benchmark_skips_the_runtime_fallback(
         benchmark.test_core_performance(
             "scatter", tmp_path, lambda details: None, monkeypatch, request=None
         )
+
+
+@pytest.mark.parametrize("requested", [None, "0", "1"])
+def test_ascend_optest_probe_preserves_triton_launch_mode(monkeypatch, requested):
+    from tools.run_optest import _ascend_probe_env_isolation
+
+    name = "TRITON_ALL_BLOCKS_PARALLEL"
+    monkeypatch.delenv(name, raising=False)
+    if requested is not None:
+        monkeypatch.setenv(name, requested)
+
+    def probe():
+        os.environ[name] = "1"
+        monkeypatch.setenv("FLAGGEMS_SOURCE_DIR", "/test/flag_gems")
+        return 7
+
+    optest = SimpleNamespace(probe_env=probe)
+    with _ascend_probe_env_isolation(optest):
+        assert optest.probe_env() == 7
+        assert os.environ.get(name) == requested
+        assert os.environ["FLAGGEMS_SOURCE_DIR"] == "/test/flag_gems"
+    assert optest.probe_env is probe
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -508,7 +552,8 @@ def test_optest_accuracy_keeps_user_filter_and_iluvatar_profile(
         assert config.option.keyword == "requested_case"
 
 
-def test_optest_delivery_schedules_once_per_parent():
+def test_optest_delivery_schedules_once_per_parent(monkeypatch):
+    monkeypatch.delenv("FLAGSPARSE_BACKEND", raising=False)
     catalog = yaml.safe_load((ROOT / "conf/operators.yaml").read_text())["ops"]
     variants = delivery_variants.load_delivery_variants()
     seen = []

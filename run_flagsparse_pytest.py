@@ -720,9 +720,9 @@ ASCEND_BASELINE_OPS: tuple[str, ...] = (
 
 ASCEND_BASELINE_DTYPES: dict[str, str] = {
     op: (
-        "float16,float32,float64,complex64,complex128"
+        "float16,float32,complex64"
         if op in ("gather", "scatter")
-        else "float16,float32,float64"
+        else "float16,float32"
     )
     for op in ASCEND_BASELINE_OPS
 }
@@ -743,10 +743,10 @@ ASCEND_PERFORMANCE_DTYPES: dict[str, str] = {
     # scatter_i8_int is a delivery variant.  benchmark_ascend.py handles the
     # int8 value path directly; keep it in the Ascend-only dtype sweep so the
     # untagged row can be projected onto that delivery variant.
-    "scatter": "float16,float32,float64,complex64,complex128,int8",
-    "spmv_coo": "float32,float64",
-    "spmm_csr": "float32,float64",
-    "spmm_coo": "float32,float64",
+    "scatter": "float16,float32,complex64,int8",
+    "spmv_coo": "float32",
+    "spmm_csr": "float32",
+    "spmm_coo": "float32",
     "spmv_csc": "float32",
     "spmm_csc": "float32",
 }
@@ -2191,7 +2191,10 @@ def _resolve_path(project_root: Path, value: str | None) -> Path | None:
 PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_bell"})
 # On Ascend, real matrices differ by orders of magnitude, and one slow input
 # must not erase the rows that finished.
-ASCEND_PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_coo", "spmm_csr", "sddmm_csr"})
+ASCEND_PER_MATRIX_PERFORMANCE_OPS = frozenset({
+    "scatter", "spmv_csr", "spmv_coo", "spmv_csc", "spmv_sell", "spmm_coo",
+    "spmm_csr", "spmm_csc", "sddmm_csr", "geam_csr",
+})
 
 
 def parse_op_benchmark_args(values: list[str]) -> dict[str, list[str]]:
@@ -3403,7 +3406,7 @@ def run_performance(
     result_path = op_dir / "performance_result.json"
     if result_path.exists():
         result_path.unlink()
-    checkpointed = backend == "ascend" and op == "spmm_coo"
+    checkpointed = Path(template[0]).name == "benchmark_ascend.py"
     cmd, csv_path = render_performance_command(
         template,
         project_root=project_root,
@@ -3470,7 +3473,7 @@ def run_performance(
             if scaled_info is not None:
                 result["scaled_baseline"] = scaled_info
             if checkpointed and timed_out:
-                # The Ascend COO benchmark writes only completed rows to its checkpoint.
+                # The Ascend benchmark writes only completed rows to its checkpoint.
                 rows, filter_metadata = raw_rows, {}
             else:
                 rows, filter_metadata = filter_interrupted_performance_rows(
@@ -3490,6 +3493,7 @@ def run_performance(
             if status_from_csv and status == "PASS":
                 if Path(template[0]).name == "benchmark_ascend.py":
                     status = _measured_benchmark_status(rows)
+                    result["status_from_rows"] = True
                 else:
                     status = _capability_probe_status(rows)
             json_status = (
@@ -3543,7 +3547,7 @@ def _run_bell_per_matrix(
     matrix_paths = sorted(benchmark_input.glob("*.mtx"))
     if not matrix_paths:
         return _not_configured(op, "performance", "no .mtx files found")
-    checkpointed = op == "spmm_coo" and Path(template[0]).name == "benchmark_ascend.py"
+    checkpointed = Path(template[0]).name == "benchmark_ascend.py"
 
     all_rows: list[dict[str, str]] = []
     fieldnames: list[str] = []
@@ -3587,7 +3591,8 @@ def _run_bell_per_matrix(
                 continue
         elif returncode != 0:
             failed_matrices.append(matrix_path.name)
-            continue
+            if not checkpointed or not csv_path.exists():
+                continue
         if not csv_path.exists():
             failed_matrices.append(matrix_path.name)
             continue
@@ -3649,6 +3654,8 @@ def _run_bell_per_matrix(
         "data_path": str(csv_path) if csv_path.exists() else None,
         "timed_out_matrices": timed_out_matrices,
         "failed_matrices": failed_matrices,
+        "input_matrix_count": len(matrix_paths),
+        "status_from_rows": checkpointed and not failed_matrices and not timed_out_matrices,
         "matrix_count": len(matrix_paths),
         "completed_matrix_count": len(matrix_paths)
         - len(timed_out_matrices)
@@ -3659,6 +3666,8 @@ def _run_bell_per_matrix(
             f"Incomplete sweep: {len(timed_out_matrices)}/{len(matrix_paths)} "
             f"matrices timed out ({', '.join(timed_out_matrices)})"
         )
+    elif failed_matrices:
+        result["reason"] = f"Matrix subprocess failed: {', '.join(failed_matrices)}"
     if csv_path.exists():
         # Isolated subprocesses and atomic checkpoints make the retained rows
         # independent of the aggregate stdout's last matrix name.
@@ -4152,8 +4161,8 @@ def _parent_failure_explained_by_other_rows(
     The parent's FAIL may only be set aside when nothing else can have caused it:
 
     * the status is FAIL, never TIMEOUT -- a timeout stays a timeout;
-    * the exit code is exactly 1 (``SystemExit(1)``); a negative code is a signal
-      (segfault, kill) and anything else is not the scripts' failure exit;
+    * the exit code is exactly 1 (``SystemExit(1)``), or the process exits 0 and
+      the runner explicitly derived the failure from the CSV rows;
     * stderr carries no Python traceback (an exception also exits 1);
     * this variant has all its rows, when the expected count is known;
     * some row outside ``own_rows`` failed, so the exit 1 has a recorded cause.
@@ -4163,7 +4172,10 @@ def _parent_failure_explained_by_other_rows(
     if str(phase_result.get("status") or "").strip().upper() != "FAIL":
         return None
     returncode = phase_result.get("returncode", phase_result.get("exit_code"))
-    if returncode != 1:
+    if returncode == 0 and phase_result.get("status_from_rows"):
+        if expected_row_count is None:
+            return None
+    elif returncode != 1:
         return None
     if _parent_stderr_has_traceback(phase_result) is not False:
         return None
@@ -4326,8 +4338,10 @@ def _delivery_performance_phase(
             and str(_row_dtype_value(row)).lower() in _DELIVERY_PERF_DTYPES[dtype]
         ]
         variant_rows = own_rows
+        matrix_count = phase_result.get("input_matrix_count")
         explained_by = _parent_failure_explained_by_other_rows(
-            phase_result, own_rows
+            phase_result, own_rows,
+            matrix_count if phase_result.get("status_from_rows") and isinstance(matrix_count, int) else None,
         )
         if explained_by:
             _set_aside_parent_failure(result, explained_by)

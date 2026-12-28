@@ -386,13 +386,14 @@ def main(argv=None):
             if _is_ascend_runtime():
                 torch._dynamo.reset()
                 gc.collect()
-                torch.npu.empty_cache()
             print(
                 f"  {row['value_dtype']:>9s}->{row['out_dtype']:<9s} {row['status']:5s} "
                 f"ours={row.get('triton_ms')} vendor={row.get('vendor_name', 'cuSPARSE')} "
                 f"vendor_ms={row.get('cann_ms', row.get('cusparse_ms'))} torch={row.get('pytorch_ms')}",
                 flush=True,
             )
+    if _is_ascend_runtime():
+        torch.npu.empty_cache()
     os.makedirs(os.path.dirname(os.path.abspath(args.csv)) or ".", exist_ok=True)
     with open(args.csv, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=FIELDS, extrasaction="ignore")

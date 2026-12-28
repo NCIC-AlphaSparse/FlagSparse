@@ -92,7 +92,7 @@ def test_benchmark_refuses_to_time_mismatched_candidate_or_baseline():
 
     assert benchmark._outputs_pass_accuracy(correct, correct, torch.float32)
     assert not benchmark._outputs_pass_accuracy(wrong, correct, torch.float32)
-    assert benchmark._outputs_pass_accuracy(
+    assert not benchmark._outputs_pass_accuracy(
         np.array([np.nan, np.inf]),
         np.array([np.nan, np.inf]),
         torch.float32,

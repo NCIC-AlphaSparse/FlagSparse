@@ -150,11 +150,19 @@ def test_row_local_spgemm_rejects_overflowing_source_offsets(last):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
-def test_row_local_spgemm_prepared_structure_is_not_exposed(device, dtype):
+@pytest.mark.parametrize("use_out", [False, True])
+def test_row_local_spgemm_prepared_structure_is_not_exposed(device, dtype, use_out):
     first, first_dense = csr_operand([2, -1, 3], [0, 1, 0], [0, 2, 3], (2, 2), dtype, device)
     second, second_dense = csr_operand([1, -2, 4], [0, 1, 1], [0, 2, 3], (2, 2), dtype, device)
     prepared = fs.prepare_spgemm_csr(*first, *second)
     output = fs.flagsparse_spgemm_csr(prepared=prepared)
+    if use_out:
+        buffers = tuple(torch.empty_like(tensor) for tensor in output[:3])
+        reused = fs.flagsparse_spgemm_csr(prepared=prepared, out=buffers)
+        for actual, buffer, expected in zip(reused[:3], buffers, output[:3]):
+            assert actual is buffer
+            torch.testing.assert_close(actual.cpu(), expected.cpu())
+        output = reused
     output[0].fill_(123)
     output[1].zero_()
     output[2].zero_()

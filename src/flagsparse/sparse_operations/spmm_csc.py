@@ -69,12 +69,22 @@ class SpmmCscAlgorithm:
     run: object
 
 
-def _ascend_spmm_csc_torch(prepared, B):
+def _ascend_spmm_csc_torch(prepared, B, result_dtype=None):
     """CSC SpMM fallback for Ascend, implemented with torch index_add."""
     n_rows, n_cols = prepared.n_rows, prepared.n_cols
     nnz = int(prepared.nnz)
     dense_cols = int(B.shape[1])
-    out_rows = n_cols if _spmm_csc_op_transposes(prepared.op) else n_rows
+    transposed = _spmm_csc_op_transposes(prepared.op)
+    out_rows = n_cols if transposed else n_rows
+    if prepared.data.dtype == torch.float16:
+        col_ids = prepared.col_ids
+        if col_ids is None:
+            col_ids = _csr_row_ids_torch(prepared.kernel_indptr, n_cols)
+        rows = prepared.kernel_indices
+        target, source = (col_ids, rows) if transposed else (rows, col_ids)
+        result = torch.zeros((out_rows, dense_cols), dtype=torch.float32, device=B.device)
+        products = prepared.data.float()[:, None] * B.float().index_select(0, source)
+        return result.index_add(0, target, products).to(result_dtype or prepared.data.dtype)
     if nnz == 0:
         return torch.zeros(
             (out_rows, dense_cols), dtype=prepared.data.dtype, device=B.device
@@ -298,6 +308,7 @@ class PreparedCscSpmm:
         "ascend_runner",
         "ascend_meta",
         "ascend_value_planes",
+        "ascend_rows_cache",
     )
 
     def __init__(
@@ -349,6 +360,17 @@ class PreparedCscSpmm:
         self.ascend_runner = None
         self.ascend_meta = {}
         self.ascend_value_planes = None
+        self.ascend_rows_cache = None
+        if (_is_ascend_runtime() and data.device.type == "npu"
+                and data.dtype in (torch.float32, torch.float16)
+                and not _spmm_csc_op_transposes(self.op)):
+            from . import _ascend_spmm_rows
+
+            self.ascend_rows_cache = _ascend_spmm_rows.prepared_topology_cache()
+            _ascend_spmm_rows.csc_topology(
+                kernel_indices, kernel_indptr, self.n_rows, self.n_cols,
+                cache=self.ascend_rows_cache, col_ids=col_ids,
+            )
         if _is_ascend_runtime() and data.is_complex():
             planes = torch.view_as_real((data.conj() if self.op == "conj" else data).resolve_conj())
             self.ascend_value_planes = (planes[:, 0].contiguous(), planes[:, 1].contiguous())
@@ -599,13 +621,15 @@ def _prepare_spmm_csc_matrix(data, indices, indptr, shape):
         raise ValueError("data, indices, indptr must be CUDA tensors")
     if not all(t.device == data.device for t in (indices, indptr)):
         raise ValueError("data, indices, indptr must be on the same CUDA device")
-    if data.dtype not in SUPPORTED_SPMM_CSC_VALUE_DTYPES:
+    ascend_half = _is_ascend_runtime() and data.dtype == torch.float16
+    if data.dtype not in SUPPORTED_SPMM_CSC_VALUE_DTYPES and not ascend_half:
         raise TypeError("CSC SpMM supports float32, float64, complex64, and complex128")
     if indices.dtype not in SUPPORTED_INDEX_DTYPES:
         raise TypeError("indices dtype must be torch.int32 or torch.int64")
     if indptr.dtype not in SUPPORTED_INDEX_DTYPES:
         raise TypeError("indptr dtype must be torch.int32 or torch.int64")
-    data = data.contiguous()
+    if not ascend_half:
+        data = data.contiguous()
     indices = indices.contiguous()
     indptr = indptr.contiguous()
     if indptr.numel() > 0:
@@ -1768,7 +1792,7 @@ def resolve_spmm_csc_algorithm(alg, op, dtype):
     op_name = _spmm_csc_op_to_name(op)
     if op_name not in algorithm.supported_ops:
         raise ValueError(_SPMM_CSC_RESERVED_OP_MESSAGE)
-    if dtype not in algorithm.supported_dtypes:
+    if dtype not in algorithm.supported_dtypes and not (_is_ascend_runtime() and dtype == torch.float16):
         raise TypeError(f"algorithm {token!r} does not support dtype {dtype}")
     return algorithm
 
@@ -1779,7 +1803,8 @@ def list_spmm_csc_algorithms(op=None, dtype=None):
     for name, algorithm in SPMM_CSC_ALGORITHMS.items():
         if op_name is not None and op_name not in algorithm.supported_ops:
             continue
-        if dtype is not None and dtype not in algorithm.supported_dtypes:
+        if (dtype is not None and dtype not in algorithm.supported_dtypes
+                and not (_is_ascend_runtime() and dtype == torch.float16)):
             continue
         names.append(name)
     return tuple(names)
@@ -1831,16 +1856,49 @@ def _spmm_csc_prepared_with_int32_indices(prepared, reason):
     )
 
 
-def _run_spmm_csc_prepared_with_fallback(prepared, B, algorithm, collect_timing=False):
+def _run_spmm_csc_prepared_with_fallback(prepared, B, algorithm, collect_timing=False, result_dtype=None):
     if _is_ascend_runtime():
-        # No Triton launch happens here, so the int64->int32 index retry never
-        # applies: torch_npu's index_add_ takes int64 indices as they are.
+        from . import _ascend_mixed, _ascend_spmm_rows, _ascend_spmx
+
         del algorithm
         compute_ms = None
         if collect_timing:
             _ACCEL.synchronize()
             t0 = time.perf_counter()
-        C = _ascend_spmm_csc_torch(prepared, B)
+        transposed = _spmm_csc_op_transposes(prepared.op)
+        n_rows = prepared.n_cols if transposed else prepared.n_rows
+        sparse_inputs = prepared.data, B, n_rows
+        indices = prepared.kernel_indices, prepared.kernel_indptr
+        if prepared.data.dtype == torch.float16:
+            use_rows = _ascend_mixed.can_run(*sparse_inputs, torch.float32, *indices)
+            use_triton = use_rows or _ascend_mixed.can_run(
+                *sparse_inputs, torch.float32, *indices, allow_negative=True, allow_wide=True,
+            )
+        else:
+            use_triton = _ascend_spmx.can_run(*sparse_inputs, allow_negative=True)
+            use_rows = (use_triton and not (prepared.data.is_neg() or B.is_neg())
+                        and _ascend_spmm_rows.supports(prepared.data, B)
+                        and _ascend_spmx.fits_narrow(*sparse_inputs, *indices))
+        if use_rows:
+            if transposed:
+                cols, ptr, order = prepared.kernel_indices, prepared.kernel_indptr, None
+            else:
+                cols, ptr, order = _ascend_spmm_rows.csc_topology(
+                    prepared.kernel_indices, prepared.kernel_indptr, n_rows, prepared.n_cols,
+                    cache=prepared.ascend_rows_cache,
+                )
+            values = prepared.data.conj() if prepared.op == "conj" else prepared.data
+            C = _ascend_spmm_rows.run_rows(
+                values, cols, ptr, B, n_rows, order=order, result_dtype=result_dtype,
+            )
+        elif use_triton:
+            C = _ascend_spmx.run(
+                prepared.data, prepared.kernel_indptr, prepared.kernel_indices, B, n_rows,
+                major_size=prepared.n_cols, major_ids=prepared.col_ids,
+                swap=not transposed, conjugate=prepared.op == "conj", result_dtype=result_dtype,
+            )
+        else:
+            C = _ascend_spmm_csc_torch(prepared, B, result_dtype=result_dtype)
         if collect_timing:
             _ACCEL.synchronize()
             compute_ms = (time.perf_counter() - t0) * 1000.0
@@ -1850,7 +1908,10 @@ def _run_spmm_csc_prepared_with_fallback(prepared, B, algorithm, collect_timing=
             "compute_ms": compute_ms,
             "block_n": prepared.block_n,
             "block_nnz": prepared.block_nnz,
-            "launch_backend": "torch_npu",
+            "launch_backend": "triton" if use_triton else "torch_npu",
+            **({"execution_path": "triton", "implementation": (
+                "ascend_spmm_rows" if use_rows else "ascend_spmx_scatter"
+            )} if use_triton else {}),
             "device_warp_size": None,
             "index_fallback_applied": False,
             "index_fallback_reason": None,
@@ -1880,6 +1941,7 @@ def flagsparse_spmm_csc_run(
     return_meta=False,
     timing=False,
     diagnostics=False,
+    out_dtype=None,
 ):
     """Run a registered native CSC SpMM route."""
     if not isinstance(prepared, PreparedCscSpmm):
@@ -1891,6 +1953,10 @@ def flagsparse_spmm_csc_run(
     alg_name = prepared.alg if alg is None else _normalize_spmm_csc_alg(alg)
     algorithm = resolve_spmm_csc_algorithm(alg_name, op_name, prepared.data.dtype)
     B = _validate_spmm_csc_B(B, prepared, _normalize_spmm_csc_op(op_name))
+    if out_dtype not in (None, prepared.data.dtype) and not (
+        _is_ascend_runtime() and prepared.data.dtype == torch.float16 and out_dtype == torch.float32
+    ):
+        raise TypeError(f"this CSC SpMM writes {prepared.data.dtype}, not {out_dtype}")
     collect_timing = bool(return_time or return_meta)
     if collect_timing:
         _ACCEL.synchronize()
@@ -1902,6 +1968,7 @@ def flagsparse_spmm_csc_run(
         B,
         algorithm,
         collect_timing=bool(timing),
+        result_dtype=out_dtype,
     )
     if collect_timing:
         event_end.record()
@@ -1937,6 +2004,8 @@ def flagsparse_spmm_csc_run(
             "index_fallback_applied": bool(route_meta.get("index_fallback_applied", prepared.index_fallback_applied)),
             "index_fallback_reason": route_meta.get("index_fallback_reason", prepared.index_fallback_reason),
         }
+        if _is_ascend_runtime() and route_meta.get("launch_backend") == "triton":
+            meta.update(execution_path=route_meta["execution_path"], implementation=route_meta["implementation"])
         if timing:
             meta["op_total_ms"] = (
                 process_cpu_ms + meta["process_gpu_ms"] + float(meta["compute_ms"] or 0.0)
@@ -1977,8 +2046,9 @@ def flagsparse_spmm_csc(
     out_dtype (or out.dtype): float16 -> float16 (default) or float32, as
     cusparseSpMM's CUDA_R_16F x CUDA_R_32F; every other value type writes itself.
     """
-    if out_dtype is None and out is not None and data is not None and torch.is_tensor(data):
-        if data.dtype == torch.float16 and out.dtype == torch.float32:
+    input_data = prepared.data if _is_ascend_runtime() and isinstance(prepared, PreparedCscSpmm) else data
+    if out_dtype is None and out is not None and torch.is_tensor(input_data):
+        if input_data.dtype == torch.float16 and out.dtype == torch.float32:
             out_dtype = torch.float32
     if out_dtype is not None and data is not None and out_dtype != data.dtype:
         if not (data.dtype == torch.float16 and out_dtype == torch.float32):
@@ -2091,7 +2161,8 @@ def flagsparse_spmm_csc(
     # this file's non/trans/folded/nnzpar/multicol paths, compute the whole
     # thing in float32 (the same "atomic_add on a float32 buffer, cast at the
     # end" shape COO already uses) and cast back once at this public boundary.
-    if prepared is None and data is not None and data.dtype == torch.float16:
+    if (not _is_ascend_runtime() and prepared is None and data is not None
+            and data.dtype == torch.float16):
         result_dtype = out_dtype or torch.float16
         float_data = None
         if (_backend_name() == "cuda" and data.device.type == "cuda"
@@ -2193,6 +2264,7 @@ def flagsparse_spmm_csc(
         return_time=return_time,
         return_meta=return_meta,
         timing=timing,
+        out_dtype=out_dtype if _is_ascend_runtime() else None,
     )
     result_dtype = (C[0] if return_time or return_meta else C).dtype
     if out_dtype is not None and out_dtype != result_dtype:

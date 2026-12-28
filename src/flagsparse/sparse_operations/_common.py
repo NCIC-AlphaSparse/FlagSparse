@@ -565,13 +565,12 @@ _ASCEND_ROW_IDS_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
 
 def _csr_row_ids_torch(indptr, n_rows, *, cache=True):
-    """Per-nonzero row index of a CSR ``indptr``, via ``repeat_interleave``.
+    """Per-nonzero row index of a CSR ``indptr``.
 
-    For the torch fallbacks (Ascend, XPU) that cannot lower ``_build_row_ids``.
-    The expansion costs as much as the SpMV it feeds, so it is cached -- but per
-    tensor OBJECT and version, never per address: the old ``data_ptr()``-keyed
-    cache handed a recycled allocation the row ids of the previous CSR pattern
-    (``index_add_(): Number of indices ... should be equal to source.size``).
+    Ascend uses a Triton binary-search kernel; other fallback runtimes use
+    ``repeat_interleave``. The expansion is cached per tensor object and version,
+    never per address: the old ``data_ptr()``-keyed cache could hand a recycled
+    allocation row ids from a different CSR pattern.
     A hit requires the very same live tensor, unmodified (``_version``), and the
     same row count; the entry is dropped when the tensor is freed, so ``id()``
     reuse cannot match. Inference tensors have no version and are not cached.
@@ -587,10 +586,16 @@ def _csr_row_ids_torch(indptr, n_rows, *, cache=True):
         ref, cached_version, cached_rows, row_ids = entry
         if ref() is indptr and cached_version == version and cached_rows == n_rows:
             return row_ids
-    row_ids = torch.repeat_interleave(
-        torch.arange(n_rows, device=indptr.device, dtype=torch.int64),
-        indptr[1:].to(torch.int64) - indptr[:-1].to(torch.int64),
-    )
+    if indptr.device.type == "npu" and _is_ascend_runtime():
+        from .sddmm_csr import _ascend_sddmm_row_ids
+
+        nnz = int(indptr[-1].item()) if indptr.numel() else 0
+        row_ids = _ascend_sddmm_row_ids(indptr, nnz, n_rows, dtype=torch.int64)
+    else:
+        row_ids = torch.repeat_interleave(
+            torch.arange(n_rows, device=indptr.device, dtype=torch.int64),
+            indptr[1:].to(torch.int64) - indptr[:-1].to(torch.int64),
+        )
     if version is None or not cache:
         return row_ids
     if _is_ascend_runtime():

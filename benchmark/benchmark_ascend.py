@@ -90,6 +90,10 @@ def _make_csr(torch, case: Case, device):
         dtype = getattr(torch, case.dtype_name)
         np_dtype = np.float64 if dtype == torch.float64 else np.float32
         matrix = matrix.astype(np_dtype, copy=False)
+        if dtype == torch.float16 and matrix.nnz:
+            peak = np.abs(matrix.data).max()
+            if np.isfinite(peak) and peak > np.finfo(np.float16).max:
+                matrix.data = (matrix.data / peak).astype(np.float16).astype(np.float32)
         actual_case = Case(
             matrix.shape[0],
             matrix.shape[1],
@@ -159,16 +163,11 @@ def _scipy_numpy(tensor):
     return value.numpy()
 
 
-# Which implementation each delivery operator actually executes on Ascend.  Every one
-# of the seven falls back to torch_npu, because 910B's Triton has no shmem extension for
-# the generic gather kernel and does not lower the CSR/COO kernels reliably -- see the
-# _is_ascend_runtime() branches in each operator module.  This matters for reading the
-# speedup column: the baseline is PyTorch-NPU, so on this backend BOTH sides of the
-# ratio are the same library and a value near 1.000x means "we ARE the baseline", not
-# "our kernel matches it".  tests/ci/test_ascend_implementation_labels.py keeps this
-# table honest against the sources.
+# Which implementation each delivery operator actually executes on Ascend. Gather
+# uses the dedicated Triton index-copy path; the PyTorch-NPU column remains its
+# comparison baseline. Keep these labels aligned with the dispatch in src/.
 ASCEND_OPERATOR_IMPLEMENTATION = {
-    "gather": "torch_npu",
+    "gather": "triton",
     "scatter": "torch_npu",
     "spmv_csr": "torch_npu",
     "spmv_coo": "torch_npu",
@@ -341,7 +340,6 @@ def _outputs_pass_accuracy(candidate, baseline, dtype):
         baseline,
         rtol=tolerance,
         atol=tolerance,
-        equal_nan=True,
     )
 
 
@@ -409,7 +407,8 @@ def row_status(fs_time) -> str:
     return "PASS" if fs_time is not None else "FAIL"
 
 
-def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None = None):
+def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None = None,
+        *, accuracy_only: bool = False):
     import torch
     import flagsparse as fs
 
@@ -492,41 +491,32 @@ def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None 
             status_parts.append(f"FlagSparse: {exc}")
             if device.type == "npu" and case.dtype_name in ("complex64", "complex128"):
                 fs_capability_reason = _ascend_complex_index_capability_reason(exc)
-        try:
-            pt_out = pt_fn()
-            _sync(torch)
-            pt_out_np = output_to_numpy(pt_out)
-            pt_err = float(np.max(np.abs(pt_out_np - scipy_ref))) if pt_out_np.size else 0.0
-        except Exception as exc:
-            status_parts.append(f"PyTorch-NPU: {exc}")
-            if device.type == "npu" and case.dtype_name in ("complex64", "complex128"):
-                baseline_capability_reason = _ascend_complex_index_capability_reason(exc)
-                if baseline_capability_reason:
-                    status_parts.append(baseline_capability_reason)
-        outputs_match = (
-            fs_out_np is not None
-            and pt_out_np is not None
-            and _outputs_pass_accuracy(
-                fs_out_np,
-                pt_out_np,
-                dtype,
-            )
-        )
-        if fs_out_np is not None and pt_out_np is not None and not outputs_match:
-            status_parts.append("FlagSparse and PyTorch-NPU outputs differ beyond tolerance")
-        if cann_operands is not None and fs_out_np is not None:
-            if not np.isfinite(fs_out_np).all() or not _outputs_pass_accuracy(fs_out_np, scipy_ref, dtype):
-                status_parts.append("FlagSparse CPU golden validation failed")
-        if not status_parts:
+        if not accuracy_only:
+            try:
+                pt_out = pt_fn()
+                _sync(torch)
+                pt_out_np = output_to_numpy(pt_out)
+                pt_err = float(np.max(np.abs(pt_out_np - scipy_ref))) if pt_out_np.size else 0.0
+            except Exception as exc:
+                status_parts.append(f"PyTorch-NPU: {exc}")
+                if device.type == "npu" and case.dtype_name in ("complex64", "complex128"):
+                    baseline_capability_reason = _ascend_complex_index_capability_reason(exc)
+                    if baseline_capability_reason:
+                        status_parts.append(baseline_capability_reason)
+        if fs_out_np is not None and not _outputs_pass_accuracy(fs_out_np, scipy_ref, dtype):
+            status_parts.append("FlagSparse CPU golden validation failed")
+        if pt_out_np is not None and not _outputs_pass_accuracy(pt_out_np, scipy_ref, dtype):
+            status_parts.append("PyTorch-NPU CPU golden validation failed")
+        if not accuracy_only and not status_parts:
             fs_time = _bench(torch, fs_fn, warmup, iters)
             pt_time = _bench(torch, pt_fn, warmup, iters)
         row_state = (
             "SKIP"
             if fs_capability_reason or baseline_capability_reason
-            else "PASS" if fs_time is not None and pt_time is not None else "FAIL"
+            else "PASS" if not status_parts else "FAIL"
         )
         if row_state == "PASS":
-            status_parts.append("PyTorch-NPU: PASS")
+            status_parts.append("CPU golden: PASS" if accuracy_only else "PyTorch-NPU: PASS")
         results.append({"op": name, "implementation": _ascend_implementation(name),
                         "execution_path": "eager" if _ascend_implementation(name) == "torch_npu" else "triton",
                         "dtype": case.dtype_name,
@@ -538,7 +528,7 @@ def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None 
                         "reason": "; ".join(status_parts) if status_parts else "unknown"})
         if prepare_ms is not None:
             results[-1].update(timed="prepared", prepare_ms=prepare_ms)
-        if cann_operands is not None:
+        if cann_operands is not None and not accuracy_only:
             fmt, arrays, dense = cann_operands
             results[-1].update(_cann_spmm_fields(
                 torch, fmt, arrays, (case.m, case.n), dense, scipy_ref,
@@ -547,13 +537,13 @@ def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None 
 
     if op in (None, "spmv_csr"):
         x = torch.randn(case.n, device=device, dtype=dtype)
-        row_ids = _torch_npu_csr_row_ids(indptr, case.m)
+        row_ids = None if accuracy_only else _torch_npu_csr_row_ids(indptr, case.m)
         record("spmv_csr", lambda: fs.flagsparse_spmv_csr(data, indices, indptr, x, (case.m, case.n)),
                lambda: _torch_npu_csr_spmv(data, indices, row_ids, x, case.m),
                _scipy_spmv(matrix, _scipy_numpy(x)), _scipy_numpy)
     if op in (None, "spmm_csr"):
         b = torch.randn(case.n, case.dense_cols, device=device, dtype=dtype)
-        row_ids = _torch_npu_csr_row_ids(indptr, case.m)
+        row_ids = None if accuracy_only else _torch_npu_csr_row_ids(indptr, case.m)
         prepare_ms = None
         if dtype == torch.float64:
             fs_fn, prepare_ms = _prepare_fp64_spmm(
@@ -568,7 +558,7 @@ def run(case: Case, warmup: int, iters: int, device_id: int = 0, op: str | None 
     if op in (None, "sddmm_csr"):
         sx = torch.randn(case.m, 32, device=device, dtype=dtype)
         sy = torch.randn(case.n, 32, device=device, dtype=dtype)
-        row_ids = _torch_npu_csr_row_ids(indptr, case.m)
+        row_ids = None if accuracy_only else _torch_npu_csr_row_ids(indptr, case.m)
         record("sddmm_csr", lambda: fs.flagsparse_sddmm_csr(data, indices, indptr, sx, sy, (case.m, case.n)),
                lambda: _torch_npu_sddmm_sampled(sx, sy, row_ids, indices),
                _scipy_sddmm(matrix, _scipy_numpy(sx), _scipy_numpy(sy)), _scipy_numpy)
@@ -740,7 +730,7 @@ def main():
     else:
         p.error(f"--input does not exist: {args.input}")
     csv_path = Path(args.csv_summary) if args.csv_summary else None
-    checkpoint = args.op == "spmm_coo" and csv_path is not None
+    checkpoint = args.op is not None and csv_path is not None
     payload = []
     for dtype_name in dtype_names:
         for matrix_path in matrix_paths:
@@ -753,8 +743,13 @@ def main():
                     op=args.op,
                 )
             except (ImportError, RuntimeError) as exc:
-                dtype_payload = [{"dtype": dtype_name, "matrix": str(matrix_path or "synthetic"),
-                                  "status": "blocked", "reason": str(exc)}]
+                dtype_payload = [{
+                    "op": args.op,
+                    "dtype": dtype_name,
+                    "matrix": matrix_path.name if matrix_path is not None else "synthetic",
+                    "status": "ERROR",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }]
             payload.extend(dtype_payload)
             if checkpoint:
                 _write_csv_summary(csv_path, payload, args.op)

@@ -27,7 +27,7 @@ which is the layout the kernels coalesce best on, but any 2D view works.
   ``A`` that ``x`` selects.
 
 Neither direction writes the same output element twice, so there are no atomics.
-Complex values go through ``view_as_real``. Ascend takes a torch_npu path.
+Complex values go through ``view_as_real``. Ascend uses Triton for f32 and c64.
 
 On CUDA the kernels go through the cached direct launcher (_musa_spmv_launch):
 Triton's JIT dispatch costs more host time than a short gemvi runs.
@@ -41,6 +41,11 @@ from types import SimpleNamespace
 import triton
 import triton.language as tl
 
+try:
+    from triton.experimental import tle
+except ImportError:
+    tle = None
+
 from ._musa_spmv_launch import fast_path_allowed, launch as _launch_direct
 from .mixed_spmx import _CUDA_DIRECT_LAUNCH
 
@@ -48,6 +53,7 @@ GEMVI_VALUE_DTYPES = (torch.float32, torch.float64, torch.complex64, torch.compl
 _BLOCK_OUT = 64
 _BLOCK_K = 32
 _CUDA_GEMVI_HOT = None
+_GEMVI_TLE = getattr(getattr(getattr(tle, "dsa", None), "ascend", None), "UB", None) is not None
 
 
 def _cuda_gemvi_signature(sources):
@@ -96,6 +102,8 @@ def _gemvi_real_kernel(
     stride_out, stride_k, alpha, beta, k_chunk, part_stride,
     HAS_BETA: tl.constexpr, ACC: tl.constexpr,
     BLOCK_OUT: tl.constexpr, BLOCK_K: tl.constexpr, OUT_INNER: tl.constexpr,
+    X_STRIDE: tl.constexpr = 1, OUT_STRIDE: tl.constexpr = 1,
+    INDEX_STRIDE: tl.constexpr = 1, NEG_INDEX: tl.constexpr = False,
 ):
     # stride_out walks op(A)'s rows (the outputs), stride_k its columns, so the
     # same kernel serves both directions: trans just swaps the two strides.
@@ -111,8 +119,10 @@ def _gemvi_real_kernel(
     for k0 in range(k_begin, k_end, BLOCK_K):
         ks = k0 + tl.arange(0, BLOCK_K)
         k_mask = ks < k_end
-        idx = tl.load(idx_ptr + ks, mask=k_mask, other=0)
-        xv = tl.load(x_ptr + ks, mask=k_mask, other=0).to(ACC)
+        idx = tl.load(idx_ptr + ks * INDEX_STRIDE, mask=k_mask, other=0)
+        if NEG_INDEX:
+            idx = -idx
+        xv = tl.load(x_ptr + ks * X_STRIDE, mask=k_mask, other=0).to(ACC)
         if OUT_INNER:
             # Outputs are adjacent in memory (column-major A, op='non'): put them on
             # the tile's last axis, which is the one Triton spreads lanes across.
@@ -129,11 +139,11 @@ def _gemvi_real_kernel(
                 other=0,
             ).to(ACC)
             acc += tl.sum(a * xv[None, :], axis=1)
-    y_ptr += split * part_stride
+    y_ptr += split * part_stride + out * OUT_STRIDE
     result = acc * alpha
     if HAS_BETA:
-        result += tl.load(y_ptr + out, mask=out_mask, other=0).to(ACC) * beta
-    tl.store(y_ptr + out, result.to(y_ptr.dtype.element_ty), mask=out_mask)
+        result += tl.load(y_ptr, mask=out_mask, other=0).to(ACC) * beta
+    tl.store(y_ptr, result.to(y_ptr.dtype.element_ty), mask=out_mask)
 
 
 @triton.jit
@@ -142,6 +152,9 @@ def _gemvi_complex_kernel(
     stride_out, stride_k, alpha_re, alpha_im, beta_re, beta_im, k_chunk, part_stride,
     HAS_BETA: tl.constexpr, ACC: tl.constexpr,
     BLOCK_OUT: tl.constexpr, BLOCK_K: tl.constexpr,
+    CONJ_A: tl.constexpr = False, CONJ_X: tl.constexpr = False,
+    X_STRIDE: tl.constexpr = 1, OUT_STRIDE: tl.constexpr = 1,
+    INDEX_STRIDE: tl.constexpr = 1, NEG_INDEX: tl.constexpr = False,
 ):
     # Strides are in real elements of the (..., 2) view; the imaginary part is +1.
     split = tl.program_id(1)
@@ -154,9 +167,13 @@ def _gemvi_complex_kernel(
     for k0 in range(k_begin, k_end, BLOCK_K):
         ks = k0 + tl.arange(0, BLOCK_K)
         k_mask = ks < k_end
-        idx = tl.load(idx_ptr + ks, mask=k_mask, other=0)
-        x_re = tl.load(x_ri_ptr + 2 * ks, mask=k_mask, other=0.0).to(ACC)
-        x_im = tl.load(x_ri_ptr + 2 * ks + 1, mask=k_mask, other=0.0).to(ACC)
+        idx = tl.load(idx_ptr + ks * INDEX_STRIDE, mask=k_mask, other=0)
+        if NEG_INDEX:
+            idx = -idx
+        x_re = tl.load(x_ri_ptr + 2 * ks * X_STRIDE, mask=k_mask, other=0.0).to(ACC)
+        x_im = tl.load(x_ri_ptr + 2 * ks * X_STRIDE + 1, mask=k_mask, other=0.0).to(ACC)
+        if CONJ_X:
+            x_im = -x_im
         # Outputs on the tile's first axis even for column-major A: measured faster
         # than the real kernel's OUT_INNER layout or a (re, im) trailing axis
         # (RTX 5090, 16384x8192 / 65536x4096 / 4096x65536: 1.0x vs 0.6-0.8x cuSPARSE).
@@ -164,24 +181,273 @@ def _gemvi_complex_kernel(
         mask = out_mask[:, None] & k_mask[None, :]
         a_re = tl.load(base, mask=mask, other=0.0).to(ACC)
         a_im = tl.load(base + 1, mask=mask, other=0.0).to(ACC)
+        if CONJ_A:
+            a_im = -a_im
         acc_re += tl.sum(a_re * x_re[None, :] - a_im * x_im[None, :], axis=1)
         acc_im += tl.sum(a_re * x_im[None, :] + a_im * x_re[None, :], axis=1)
-    y_ri_ptr += split * part_stride
+    y_ri_ptr += split * part_stride + 2 * out * OUT_STRIDE
     res_re = acc_re * alpha_re - acc_im * alpha_im
     res_im = acc_re * alpha_im + acc_im * alpha_re
     if HAS_BETA:
-        y_re = tl.load(y_ri_ptr + 2 * out, mask=out_mask, other=0.0).to(ACC)
-        y_im = tl.load(y_ri_ptr + 2 * out + 1, mask=out_mask, other=0.0).to(ACC)
+        y_re = tl.load(y_ri_ptr, mask=out_mask, other=0.0).to(ACC)
+        y_im = tl.load(y_ri_ptr + 1, mask=out_mask, other=0.0).to(ACC)
         res_re += y_re * beta_re - y_im * beta_im
         res_im += y_re * beta_im + y_im * beta_re
-    tl.store(y_ri_ptr + 2 * out, res_re, mask=out_mask)
-    tl.store(y_ri_ptr + 2 * out + 1, res_im, mask=out_mask)
+    tl.store(y_ri_ptr, res_re, mask=out_mask)
+    tl.store(y_ri_ptr + 1, res_im, mask=out_mask)
+
+
+@triton.jit
+def _ascend_gemvi_tile(
+    output, matrix, values, indices, n_out, nnz, stride_out, stride_k,
+    alpha_re, alpha_im, beta_re, beta_im, HAS_BETA: tl.constexpr,
+    COMPLEX: tl.constexpr, CONJ_A: tl.constexpr, CONJ_X: tl.constexpr,
+    VALUE_STRIDE: tl.constexpr, OUT_STRIDE: tl.constexpr, INDEX64: tl.constexpr,
+    OUT_INNER: tl.constexpr, BLOCK_OUT: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    split = tl.program_id(1)
+    out = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    entries = split * BLOCK_K + tl.arange(0, BLOCK_K)
+    valid_out = out < n_out
+    valid_k = entries < nnz
+    index = tl.load(indices + entries, valid_k, 0)
+    if INDEX64:
+        index = index.to(tl.int64)
+        out_offset = out.to(tl.int64) * stride_out
+    else:
+        index = index.to(tl.int32)
+        out_offset = out * stride_out
+    if OUT_INNER:
+        offsets = index[:, None] * stride_k + out_offset[None, :]
+        mask = valid_k[:, None] & valid_out[None, :]
+        axis: tl.constexpr = 0
+    else:
+        offsets = out_offset[:, None] + index[None, :] * stride_k
+        mask = valid_out[:, None] & valid_k[None, :]
+        axis: tl.constexpr = 1
+    if COMPLEX:
+        components = tl.arange(0, 2)
+        pair = tl.load(matrix + 2 * offsets[:, :, None] + components[None, None, :],
+                       mask[:, :, None], 0)
+        matrix_re, matrix_im = tl.split(pair)
+        values_re = tl.load(values + 2 * entries * VALUE_STRIDE, valid_k, 0)
+        values_im = tl.load(values + 2 * entries * VALUE_STRIDE + 1, valid_k, 0)
+        if CONJ_A:
+            matrix_im = -matrix_im
+        if CONJ_X:
+            values_im = -values_im
+        if OUT_INNER:
+            values_re = values_re[:, None]
+            values_im = values_im[:, None]
+        else:
+            values_re = values_re[None, :]
+            values_im = values_im[None, :]
+        acc_re = tl.sum(matrix_re * values_re - matrix_im * values_im, axis)
+        acc_im = tl.sum(matrix_re * values_im + matrix_im * values_re, axis)
+        target = output + 2 * (split * n_out + out * OUT_STRIDE)
+        result_re = alpha_re * acc_re - alpha_im * acc_im
+        result_im = alpha_re * acc_im + alpha_im * acc_re
+        if HAS_BETA:
+            out_re = tl.load(target, valid_out, 0)
+            out_im = tl.load(target + 1, valid_out, 0)
+            result_re += out_re * beta_re - out_im * beta_im
+            result_im += out_im * beta_re + out_re * beta_im
+        tl.store(target, result_re, valid_out)
+        tl.store(target + 1, result_im, valid_out)
+    else:
+        elements = tl.load(matrix + offsets, mask, 0)
+        coeff = tl.load(values + entries * VALUE_STRIDE, valid_k, 0)
+        if OUT_INNER:
+            acc = tl.sum(elements * coeff[:, None], axis)
+        else:
+            acc = tl.sum(elements * coeff[None, :], axis)
+        target = output + split * n_out + out * OUT_STRIDE
+        result = alpha_re * acc
+        if HAS_BETA:
+            result += beta_re * tl.load(target, valid_out, 0)
+        tl.store(target, result, valid_out)
+
+
+@triton.jit
+def _ascend_gemvi_complex_columns(
+    matrix, values, indices, partial, n_out, nnz, stride_k,
+    VALUE_STRIDE: tl.constexpr, CONJ_A: tl.constexpr, CONJ_X: tl.constexpr,
+    BLOCK_OUT: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Stream contiguous interleaved columns through UB; gather only once per tile."""
+    split = tl.program_id(1)
+    start = tl.program_id(0) * (2 * BLOCK_OUT)
+    lane = tl.arange(0, 2 * BLOCK_OUT)
+    offset = start + lane
+    buf = tle.dsa.alloc([2 * BLOCK_OUT], tl.float32, tle.dsa.ascend.UB)
+    same = tl.zeros((2 * BLOCK_OUT,), tl.float32)
+    cross = tl.zeros((2 * BLOCK_OUT,), tl.float32)
+    for entry in range(split * BLOCK_K, tl.minimum((split + 1) * BLOCK_K, nnz)):
+        column = tl.load(indices + entry).to(tl.int32)
+        real = tl.load(values + entry * (2 * VALUE_STRIDE))
+        imag = tl.load(values + entry * (2 * VALUE_STRIDE) + 1)
+        if CONJ_X:
+            imag = -imag
+        tle.dsa.copy(matrix + column * (2 * stride_k) + offset, buf,
+                     [tl.minimum(2 * n_out - start, 2 * BLOCK_OUT)])
+        tile = tle.dsa.to_tensor(buf)
+        same += tile * real
+        cross += tile * imag
+    odd = (lane & 1) != 0
+    if CONJ_A:
+        same = tl.where(odd, -same, same)
+        cross = tl.where(odd, -cross, cross)
+    swapped = tl.gather(cross, lane ^ 1, 0)
+    tl.store(partial + split * (2 * n_out) + offset, same + tl.where(odd, swapped, -swapped),
+             offset < 2 * n_out)
+
+
+@triton.jit
+def _ascend_gemvi_complex_bucket(
+    values, indices, packed_values, packed_indices, nnz,
+    WINDOW: tl.constexpr, CAPACITY: tl.constexpr, VALUE_STRIDE: tl.constexpr,
+):
+    """Pack each window once, keeping all stored entries, including duplicates."""
+    split = tl.program_id(0)
+    entry = tl.arange(0, CAPACITY)
+    column = tl.load(indices + entry, entry < nnz, 0).to(tl.int32)
+    local = column - split * WINDOW
+    active = (entry < nnz) & (local >= 0) & (local < WINDOW)
+    prefix = tl.cumsum(active.to(tl.int32), 0)
+    total = tl.sum(active.to(tl.int32), 0)
+    rank = tl.where(active, prefix - 1, total + entry - prefix)
+    source = entry * (2 * VALUE_STRIDE)
+    real = tl.load(values + source, active, 0.)
+    imag = tl.load(values + source + 1, active, 0.)
+    dest = split * CAPACITY + rank
+    tl.store(packed_indices + dest, tl.where(active, local, -1))
+    tl.store(packed_values + 2 * dest, real)
+    tl.store(packed_values + 2 * dest + 1, imag)
+
+
+@triton.jit
+def _ascend_gemvi_real_bucket(
+    values, indices, packed_values, packed_indices, nnz,
+    WINDOW: tl.constexpr, CAPACITY: tl.constexpr,
+):
+    """Compact each window without combining repeated sparse indices."""
+    split = tl.program_id(0)
+    entry = tl.arange(0, CAPACITY)
+    index = tl.load(indices + entry, entry < nnz, 0).to(tl.int32)
+    local = index - split * WINDOW
+    active = (entry < nnz) & (local >= 0) & (local < WINDOW)
+    prefix = tl.cumsum(active.to(tl.int32), 0)
+    total = tl.sum(active.to(tl.int32), 0)
+    rank = tl.where(active, prefix - 1, total + entry - prefix)
+    value = tl.load(values + entry, active, 0.0)
+    dest = split * CAPACITY + rank
+    tl.store(packed_indices + dest, tl.where(active, local, -1))
+    tl.store(packed_values + dest, value)
+
+
+@triton.jit
+def _ascend_gemvi_real_rows(
+    matrix, values, indices, output, n_out: tl.constexpr, n_in: tl.constexpr,
+    stride_out: tl.constexpr, window: tl.constexpr, capacity: tl.constexpr,
+    splits: tl.constexpr, row_base: tl.constexpr, alpha: tl.constexpr,
+    beta: tl.constexpr, has_beta: tl.constexpr, out_stride: tl.constexpr,
+):
+    row = row_base + tl.program_id(0)
+    split = tl.program_id(1)
+    source = split * capacity + tl.arange(0, capacity)
+    local = tl.load(indices + source)
+    active = local >= 0
+    local = tl.maximum(local, 0)
+    weight = tl.load(values + source, active, 0.0)
+    offset = split * window + tl.arange(0, window)
+    tile = tl.load(matrix + row * stride_out + offset, offset < n_in, 0.0)
+    selected = tl.gather(tile, local, 0)
+    result = tl.sum(tl.where(active, selected * weight, 0.0), 0)
+    if splits == 1:
+        target = output + row * out_stride
+        result *= alpha
+        if has_beta:
+            result += beta * tl.load(target)
+        tl.store(target, result)
+    else:
+        tl.store(output + split * n_out + row, result)
+
+
+@triton.jit
+def _ascend_gemvi_complex_rows(
+    matrix, values, indices, partial, N_OUT: tl.constexpr, N_IN: tl.constexpr,
+    STRIDE_OUT: tl.constexpr, ROW_BASE: tl.constexpr, WINDOW: tl.constexpr, CAPACITY: tl.constexpr,
+    CONJ_A: tl.constexpr, CONJ_X: tl.constexpr,
+):
+    """Read a contiguous row window, then gather the stored columns on chip."""
+    row = ROW_BASE + tl.program_id(0)
+    split = tl.program_id(1)
+    start = split * WINDOW
+    entry = tl.arange(0, CAPACITY)
+    source = split * CAPACITY + entry
+    local = tl.load(indices + source)
+    active = local >= 0
+    local = tl.maximum(local, 0)
+    x_re = tl.load(values + source * 2, active, 0.)
+    x_im = tl.load(values + source * 2 + 1, active, 0.)
+    offset = start * 2 + tl.arange(0, 2 * WINDOW)
+    tile = tl.load(matrix + 2 * row * STRIDE_OUT + offset, offset < 2 * N_IN, 0.)
+    a_re = tl.gather(tile, 2 * local, 0)
+    a_im = tl.gather(tile, 2 * local + 1, 0)
+    if CONJ_A:
+        a_im = -a_im
+    if CONJ_X:
+        x_im = -x_im
+    real_sum = tl.sum(tl.where(active, a_re * x_re - a_im * x_im, 0.), 0)
+    imag_sum = tl.sum(tl.where(active, a_im * x_re + a_re * x_im, 0.), 0)
+    dest = 2 * (split * N_OUT + row)
+    tl.store(partial + dest, real_sum)
+    tl.store(partial + dest + 1, imag_sum)
+
+
+@triton.jit
+def _ascend_gemvi_init(coefficients, present, n_in, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(coefficients + offsets, 0.0, offsets < n_in)
+    tl.store(present + offsets, 0, offsets < n_in)
+
+
+@triton.jit
+def _ascend_gemvi_expand(values, indices, coefficients, present, nnz, BLOCK: tl.constexpr):
+    entries = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = entries < nnz
+    index = tl.load(indices + entries, valid, 0)
+    value = tl.load(values + entries, valid, 0)
+    tl.atomic_add(coefficients + index, value, valid, sem="relaxed")
+    tl.atomic_max(present + index, 1, valid, sem="relaxed")
+
+
+@triton.jit
+def _ascend_gemvi_dense_tile(output, matrix, coefficients, present, n_out, n_in, stride_out,
+                             alpha, beta, HAS_BETA: tl.constexpr,
+                             SPLIT: tl.constexpr, BLOCK_OUT: tl.constexpr, BLOCK_K: tl.constexpr):
+    split = tl.program_id(1)
+    out = tl.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    inner = split * BLOCK_K + tl.arange(0, BLOCK_K)
+    valid = out < n_out
+    vector = tl.load(coefficients + inner, inner < n_in, 0)
+    active = tl.load(present + inner, inner < n_in, 0) != 0
+    elements = tl.load(matrix + out[:, None] * stride_out + inner[None, :],
+                       valid[:, None] & (inner[None, :] < n_in), 0)
+    acc = tl.sum(tl.where(active[None, :], elements * vector[None, :], 0), 1)
+    target = output + split * n_out + out
+    if not SPLIT:
+        acc *= alpha
+        if HAS_BETA:
+            acc += beta * tl.load(target, valid, 0)
+    tl.store(target, acc, valid)
 
 
 @triton.jit
 def _gemvi_reduce_kernel(
     y_ptr, part_ptr, n_out, n_split, alpha_re, alpha_im, beta_re, beta_im,
     HAS_BETA: tl.constexpr, COMPLEX: tl.constexpr, ACC: tl.constexpr, BLOCK: tl.constexpr,
+    OUT_STRIDE: tl.constexpr = 1,
 ):
     """y = alpha * sum(partials) + beta * y; complex arrays are (re, im) views."""
     out = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -196,17 +462,18 @@ def _gemvi_reduce_kernel(
             acc_im += tl.load(base + 1, mask=mask, other=0.0).to(ACC)
     res_re = acc_re * alpha_re - acc_im * alpha_im
     res_im = acc_re * alpha_im + acc_im * alpha_re
+    y_ptr += width * out * OUT_STRIDE
     if HAS_BETA:
-        y_re = tl.load(y_ptr + width * out, mask=mask, other=0.0).to(ACC)
+        y_re = tl.load(y_ptr, mask=mask, other=0.0).to(ACC)
         res_re += y_re * beta_re
         res_im += y_re * beta_im
         if COMPLEX:
-            y_im = tl.load(y_ptr + 2 * out + 1, mask=mask, other=0.0).to(ACC)
+            y_im = tl.load(y_ptr + 1, mask=mask, other=0.0).to(ACC)
             res_re -= y_im * beta_im
             res_im += y_im * beta_re
-    tl.store(y_ptr + width * out, res_re.to(y_ptr.dtype.element_ty), mask=mask)
+    tl.store(y_ptr, res_re.to(y_ptr.dtype.element_ty), mask=mask)
     if COMPLEX:
-        tl.store(y_ptr + 2 * out + 1, res_im.to(y_ptr.dtype.element_ty), mask=mask)
+        tl.store(y_ptr + 1, res_im.to(y_ptr.dtype.element_ty), mask=mask)
 
 
 def _cdiv(a, b):
@@ -260,6 +527,165 @@ def _launch(kernel, grid, tensors, scalars, constants):
         kernel[grid](*tensors, *scalars, *constants, num_warps=4)
 
 
+def _try_ascend_gemvi_complex(matrix, values, indices, target, n_out, n_in, stride_out, stride_k,
+                             alpha, beta, conj_out):
+    nnz = values.numel()
+    if (not (256 <= n_out and 16 <= nnz <= 4096)
+            or 2 * ((n_out - 1) * stride_out + (n_in - 1) * stride_k + 1) >= 2**31
+            or any(tensor.is_neg() for tensor in (matrix, values, target, indices))):
+        return False
+    columns = (_GEMVI_TLE and stride_out == 1 and stride_k >= n_out
+               and stride_k % 4 == 0 and matrix.storage_offset() % 4 == 0)
+    rows = stride_k == 1 and stride_out >= n_in and n_in <= 65536 and n_in <= nnz * 32 and nnz <= 2048
+    if not (rows or columns):
+        return False
+    if columns:
+        block_out, block_k = 1024, 64
+        splits = _cdiv(nnz, block_k)
+        out_tiles = _cdiv(n_out, block_out)
+        if out_tiles * splits > 65535 or n_out * splits > 8 * 1024 * 1024:
+            return False
+    else:
+        window = min(8192, triton.next_power_of_2(n_in))
+        splits = _cdiv(n_in, window)
+        if n_out * splits > 262144:
+            return False
+    dtype, device = torch.float32, matrix.device
+    matrix_view = torch.view_as_real(matrix.conj() if matrix.is_conj() else matrix)
+    values_view = torch.view_as_real(values.conj() if values.is_conj() else values)
+    value_stride = values.stride(0)
+    conj_a, conj_x = matrix.is_conj() != conj_out, values.is_conj() != conj_out
+    partial = torch.empty((splits, n_out, 2), dtype=dtype, device=device)
+    if columns:
+        _ascend_gemvi_complex_columns[(out_tiles, splits)](
+            matrix_view, values_view, indices, partial, n_out, nnz, stride_k,
+            value_stride, conj_a, conj_x, block_out, block_k, multibuffer=False,
+        )
+    else:
+        capacity = triton.next_power_of_2(nnz)
+        packed_indices = torch.empty((splits, capacity), dtype=torch.int32, device=device)
+        packed_values = torch.empty((splits, capacity, 2), dtype=dtype, device=device)
+        _ascend_gemvi_complex_bucket[(splits,)](
+            values_view, indices, packed_values, packed_indices, nnz,
+            window, capacity, value_stride, multibuffer=False,
+        )
+        rows_per_launch = 65535 // splits
+        for row_base in range(0, n_out, rows_per_launch):
+            grid = (min(rows_per_launch, n_out - row_base), splits)
+            _ascend_gemvi_complex_rows[grid](
+                matrix_view, packed_values, packed_indices, partial, n_out, n_in,
+                stride_out, row_base, window, capacity, conj_a, conj_x, multibuffer=False,
+            )
+    _gemvi_reduce_kernel[(_cdiv(n_out, 256),)](
+        torch.view_as_real(target), partial, n_out, splits, alpha.real, alpha.imag, beta.real,
+        beta.imag, beta != 0, True, tl.float32, 256, target.stride(0), num_warps=4,
+    )
+    return True
+
+
+def _try_ascend_gemvi_real_rows(matrix, values, indices, target, n_out, n_in,
+                                stride_out, stride_k, alpha, beta):
+    nnz = values.numel()
+    out_stride = target.stride(0)
+    if (matrix.dtype != torch.float32 or indices.dtype != torch.int32
+            or values.stride(0) != 1 or indices.stride(0) != 1
+            or stride_k != 1 or stride_out < n_in
+            or n_out < 256 or not 128 <= nnz <= 4096
+            or n_in > 65536 or n_in > nnz * 64
+            or (n_out - 1) * stride_out + (n_in - 1) >= 2**31
+            or (n_out - 1) * out_stride >= 2**31):
+        return False
+    window = min(8192, triton.next_power_of_2(n_in))
+    splits = _cdiv(n_in, window)
+    if n_out * splits > 8 * 1024 * 1024:
+        return False
+    capacity = triton.next_power_of_2(nnz)
+    packed_values = torch.empty((splits, capacity), dtype=torch.float32, device=matrix.device)
+    packed_indices = torch.empty((splits, capacity), dtype=torch.int32, device=matrix.device)
+    _ascend_gemvi_real_bucket[(splits,)](
+        values, indices, packed_values, packed_indices, nnz, window, capacity,
+        multibuffer=False,
+    )
+    partial = (torch.empty((splits, n_out), dtype=torch.float32, device=matrix.device)
+               if splits > 1 else target)
+    alpha_re, beta_re = complex(alpha).real, complex(beta).real
+    has_beta = beta != 0
+    rows_per_launch = 65535 // splits
+    for row_base in range(0, n_out, rows_per_launch):
+        grid = (min(rows_per_launch, n_out - row_base), splits)
+        _ascend_gemvi_real_rows[grid](
+            matrix, packed_values, packed_indices, partial, n_out, n_in, stride_out,
+            window, capacity, splits, row_base, alpha_re, beta_re, has_beta,
+            out_stride, multibuffer=False,
+        )
+    if splits > 1:
+        _gemvi_reduce_kernel[(_cdiv(n_out, 256),)](
+            target, partial, n_out, splits, alpha_re, 0.0, beta_re, 0.0,
+            has_beta, False, tl.float32, 256, out_stride, num_warps=4,
+        )
+    return True
+
+
+def _run_ascend_gemvi_tile(matrix, values, indices, target, n_out, stride_out, stride_k,
+                          alpha, beta, conj_out):
+    nnz = values.numel()
+    complex_values = matrix.is_complex()
+    if not complex_values and stride_k == 1 and nnz <= 4096:
+        outer_tile = 4 if nnz <= 2048 else 2
+        inner_tile = triton.next_power_of_2(max(1, nnz))
+    else:
+        outer_tile, inner_tile = (64, 16) if stride_out == 1 else (16, 32)
+    n_split = _cdiv(nnz, inner_tile)
+    width = 2 if complex_values else 1
+    out_stride = target.stride(0)
+    if n_split > 1:
+        partial = torch.empty(n_split * n_out * width, dtype=torch.float32, device=matrix.device)
+        first_out, first_alpha, first_beta, first_stride = partial, 1 + 0j, 0j, 1
+    else:
+        first_out = torch.view_as_real(target) if complex_values else target
+        first_alpha, first_beta, first_stride = alpha, beta, out_stride
+    if complex_values:
+        matrix_view = torch.view_as_real(matrix.conj() if matrix.is_conj() else matrix)
+        values_view = torch.view_as_real(values.conj() if values.is_conj() else values)
+    else:
+        matrix_view, values_view = matrix, values
+    index64 = width * sum((size - 1) * stride for size, stride in zip(matrix.shape, matrix.stride())) >= 2**31
+    _ascend_gemvi_tile[(_cdiv(n_out, outer_tile), n_split)](
+        first_out, matrix_view, values_view, indices, n_out, nnz, stride_out, stride_k,
+        first_alpha.real, first_alpha.imag, first_beta.real, first_beta.imag,
+        first_beta != 0, complex_values, matrix.is_conj() != conj_out,
+        values.is_conj() != conj_out, values.stride(0), first_stride, index64,
+        stride_out == 1, outer_tile, inner_tile, multibuffer=False,
+    )
+    if n_split > 1:
+        target_view = torch.view_as_real(target) if complex_values else target
+        _gemvi_reduce_kernel[(_cdiv(n_out, 256),)](
+            target_view, partial, n_out, n_split, alpha.real, alpha.imag, beta.real, beta.imag,
+            beta != 0, complex_values, tl.float32, 256, out_stride, num_warps=4,
+        )
+
+
+def _run_ascend_gemvi_dense(matrix, values, indices, target, n_out, n_in, stride_out, alpha, beta):
+    coefficients = torch.empty(n_in, dtype=matrix.dtype, device=matrix.device)
+    present = torch.empty(n_in, dtype=torch.int32, device=matrix.device)
+    _ascend_gemvi_init[(_cdiv(n_in, 1024),)](coefficients, present, n_in, 1024)
+    _ascend_gemvi_expand[(_cdiv(values.numel(), 256),)](
+        values, indices, coefficients, present, values.numel(), 256, multibuffer=False,
+    )
+    block_out, block_k = 8, 1024
+    splits = _cdiv(n_in, block_k)
+    partial = torch.empty(splits * n_out, dtype=matrix.dtype, device=matrix.device) if splits > 1 else target
+    _ascend_gemvi_dense_tile[(_cdiv(n_out, block_out), splits)](
+        partial, matrix, coefficients, present, n_out, n_in, stride_out, alpha, beta,
+        beta != 0, splits > 1, block_out, block_k, multibuffer=False,
+    )
+    if splits > 1:
+        _gemvi_reduce_kernel[(_cdiv(n_out, 256),)](
+            target, partial, n_out, splits, alpha, 0.0, beta, 0.0,
+            beta != 0, False, tl.float32, 256, num_warps=4,
+        )
+
+
 def _validate_gemvi(A, values, indices, y, op, beta, check_range):
     for tensor, label in ((A, "A"), (values, "values"), (indices, "indices")):
         if not torch.is_tensor(tensor):
@@ -288,7 +714,13 @@ def _validate_gemvi(A, values, indices, y, op, beta, check_range):
             raise ValueError(f"y must be a 1D tensor of length {n_out}")
         if y.dtype != A.dtype or y.device != A.device:
             raise ValueError("y must match A's dtype and device")
-    if check_range and indices.numel():
+    if (check_range and indices.numel() and A.device.type == "npu" and _is_ascend_runtime()
+            and A.dtype in (torch.float32, torch.complex64) and n_in <= _INDEX_LIMIT_INT32
+            and indices.numel() * max(1, indices.stride(0)) < 2**31):
+        from ._ascend_index_copy import _without_negative_view, validate_range
+
+        validate_range(_without_negative_view(indices), n_in, negate=indices.is_neg())
+    elif check_range and indices.numel():
         bounds = torch.stack((indices.min(), indices.max())).to(torch.int64).cpu()
         if int(bounds[0]) < 0 or int(bounds[1]) >= n_in:
             raise IndexError(f"indices must lie in [0, {n_in})")
@@ -370,25 +802,79 @@ def flagsparse_gemvi(
     if return_time:
         _ACCEL.synchronize()
         t0 = time.perf_counter()
-    if _is_ascend_runtime():
+    ascend = _is_ascend_runtime()
+    conj_out = ascend and y is not None and y.is_conj()
+    if ascend and (A.device.type != "npu" or A.dtype in (torch.float64, torch.complex128)):
         result = _torch_gemvi(A, values, indices, y, op, alpha, beta)
         if y is not None:
             y.copy_(result)
             result = y
     else:
-        target = y if y is not None and y.is_contiguous() else torch.empty(
+        store_y = y.conj() if conj_out else y
+        negative_indices = False
+        if ascend:
+            from ._ascend_index_copy import _copy_vector, _shares_storage, _without_negative_view
+
+            negative_out = store_y is not None and store_y.is_neg()
+            if A.is_neg() ^ values.is_neg() ^ negative_out:
+                alpha = -alpha
+            negative_indices = indices.is_neg()
+            A, values, indices, store_y = (
+                _without_negative_view(tensor) for tensor in (A, values, indices, store_y)
+            )
+            if store_y is not None and n_out > 1 and store_y.stride(0) == 0:
+                raise RuntimeError("GEMVI output has overlapping elements")
+            direct_out = store_y is not None and not any(
+                _shares_storage(store_y, operand) for operand in (A, values, indices)
+            )
+        else:
+            direct_out = y is not None and y.is_contiguous()
+        target = store_y if direct_out else torch.empty(
             n_out, dtype=A.dtype, device=A.device
         )
-        if y is not None and target is not y and beta != 0:
-            target.copy_(y)
+        if store_y is not None and not direct_out and beta != 0:
+            if ascend:
+                _copy_vector(store_y, target)
+            else:
+                target.copy_(store_y)
         nnz = int(values.numel())
-        idx = indices.to(torch.int32) if indices.dtype == torch.int64 else indices
-        idx = idx.contiguous()
-        x = values.contiguous()
+        idx = indices.to(torch.int32) if not ascend and indices.dtype == torch.int64 else indices
+        if not ascend:
+            idx = idx.contiguous()
+        x = values if ascend else values.contiguous()
+        regular_indices = not negative_indices and idx.stride(0) == 1
         s0, s1 = A.stride()
         stride_out, stride_k = (s0, s1) if op == "non" else (s1, s0)
         has_beta = beta != 0
-        if n_out:
+        n_in = A.shape[1] if op == "non" else A.shape[0]
+        if (ascend and op == "non" and regular_indices and x.stride(0) == target.stride(0) == 1
+                and A.dtype == torch.float32 and stride_k == 1 and stride_out >= n_in
+                and nnz >= 256 and n_in <= nnz * 64 and n_out >= 256
+                and _cdiv(n_out, 8) * _cdiv(n_in, 1024) <= 65535
+                and (n_out - 1) * stride_out + n_in < 2**31):
+            _run_ascend_gemvi_dense(A, x, idx, target, n_out, n_in, stride_out,
+                                   float(complex(alpha).real), float(complex(beta).real))
+        elif (ascend and regular_indices and A.dtype == torch.complex64 and _try_ascend_gemvi_complex(
+                A, x, idx, target, n_out, n_in, stride_out, stride_k,
+                complex(alpha).conjugate() if conj_out else complex(alpha),
+                complex(beta).conjugate() if conj_out else complex(beta), conj_out)):
+            pass
+        elif (ascend and regular_indices and not negative_indices
+                and _try_ascend_gemvi_real_rows(
+                    A, x, idx, target, n_out, n_in, stride_out, stride_k, alpha, beta)):
+            pass
+        elif (ascend and regular_indices and n_out >= 256 and 1 <= nnz <= 4096
+                and (A.is_complex() or stride_out != 1)
+                and (
+                    _cdiv(n_out, 4 if nnz <= 2048 else 2) <= 65535
+                    if not A.is_complex() and stride_k == 1
+                    else _cdiv(n_out, 16) * _cdiv(nnz, 16) <= 65535
+                )):
+            a_c, b_c = complex(alpha), complex(beta)
+            if conj_out:
+                a_c, b_c = a_c.conjugate(), b_c.conjugate()
+            _run_ascend_gemvi_tile(A, x, idx, target, n_out, stride_out, stride_k, a_c, b_c, conj_out)
+        elif n_out:
             complex_ = A.is_complex()
             if complex_:
                 acc = tl.float64 if A.dtype == torch.complex128 else tl.float32
@@ -397,6 +883,8 @@ def flagsparse_gemvi(
                 acc = tl.float64 if A.dtype == torch.float64 else tl.float32
                 part_dtype = torch.float64 if A.dtype == torch.float64 else torch.float32
             a_c, b_c = complex(alpha), complex(beta)
+            if conj_out:
+                a_c, b_c = a_c.conjugate(), b_c.conjugate()
             n_split = _split_count(n_out, nnz, A.element_size(), A.device)
             k_chunk = _cdiv(max(1, nnz), n_split)
             k_chunk = _cdiv(k_chunk, _BLOCK_K) * _BLOCK_K
@@ -413,7 +901,9 @@ def flagsparse_gemvi(
             if complex_:
                 kernel = _gemvi_complex_kernel
                 fa, fb = complex(first_alpha), complex(first_beta)
-                tensors = (first_out, torch.view_as_real(A), torch.view_as_real(x), idx)
+                a_view = A.conj() if ascend and A.is_conj() else A
+                x_view = x.conj() if ascend and x.is_conj() else x
+                tensors = (first_out, torch.view_as_real(a_view), torch.view_as_real(x_view), idx)
                 scalars = (n_out, nnz, 2 * stride_out, 2 * stride_k,
                            fa.real, fa.imag, fb.real, fb.imag, k_chunk, part_stride)
             else:
@@ -423,10 +913,17 @@ def flagsparse_gemvi(
                            float(complex(first_alpha).real), float(complex(first_beta).real),
                            k_chunk, part_stride)
             constants = (first_has_beta, acc, _BLOCK_OUT, _BLOCK_K)
-            if not complex_:
+            if complex_ and ascend:
+                constants += (A.is_conj() != conj_out, x.is_conj() != conj_out,
+                              x_view.stride(0), 1 if n_split > 1 else target.stride(0),
+                              idx.stride(0), negative_indices)
+            elif not complex_:
                 # OUT_INNER: unit stride along the outputs, i.e. column-major A with
                 # op='non' or row-major A with op='trans'.
                 constants += (stride_out == 1,)
+                if ascend:
+                    constants += (x.stride(0), 1 if n_split > 1 else target.stride(0),
+                                  idx.stride(0), negative_indices)
             grid = (_cdiv(n_out, _BLOCK_OUT), n_split)
             bound = _launch(kernel, grid, tensors, scalars, constants)
             if (_CUDA_DIRECT_LAUNCH and n_split == 1 and target is y
@@ -447,6 +944,8 @@ def flagsparse_gemvi(
                 reduce_tensors = (y_view, part)
                 reduce_scalars = (n_out, n_split, a_c.real, a_c.imag, b_c.real, b_c.imag)
                 reduce_constants = (has_beta, complex_, acc, 256)
+                if ascend:
+                    reduce_constants += (target.stride(0),)
                 reduce_bound = _launch(
                     _gemvi_reduce_kernel, (_cdiv(n_out, 256),), reduce_tensors,
                     reduce_scalars, reduce_constants,
@@ -466,8 +965,14 @@ def flagsparse_gemvi(
                                 tuple(t.data_ptr() for t in reduce_tensors)),
                         stream=_ACCEL.current_stream(A.device).cuda_stream,
                     )
-        if y is not None and target is not y:
-            y.copy_(target)
+        if y is not None:
+            if not direct_out:
+                if ascend:
+                    _copy_vector(target, store_y)
+                else:
+                    store_y.copy_(target)
+            if ascend and n_out:
+                torch.autograd.graph.increment_version(y)
             target = y
         result = target
     if return_time:

@@ -133,14 +133,14 @@ def test_the_probe_casts_to_fp64_only_after_leaving_the_device():
     assert "dense.cpu().to(torch.float64)" in source
 
 
-def test_unbenchmarked_probe_operators_keep_both_delivery_dtypes():
-    """Remaining capability probes still cover both COO delivery dtypes."""
+def test_generic_probes_keep_both_dtypes_and_ascend_coo_uses_fp32():
+    """Generic probes retain FP64 coverage outside the delivery sweep."""
     runner = _runner()
     assert runner.PROBE_DTYPE_ARGS == ("--dtypes", "float32,float64")
     for op in ("spmv_coo", "spmm_coo"):
         template = runner.ASCEND_PERFORMANCE_COMMANDS[op]
         assert template[0] == "benchmark/benchmark_ascend.py", op
-        assert template[template.index("--dtypes") + 1] == "float32,float64", op
+        assert template[template.index("--dtypes") + 1] == "float32", op
     generic = runner._probe_command("spmv_coo")
     assert generic[generic.index("--dtypes") + 1] == "float32,float64"
 
@@ -293,7 +293,7 @@ def test_coo_delivery_performance_uses_pytorch_baselines_not_probe_rows():
     for op in ("spmv_coo", "spmm_coo"):
         command = runner.ASCEND_PERFORMANCE_COMMANDS[op]
         assert command[0] == "benchmark/benchmark_ascend.py"
-        assert command[command.index("--dtypes") + 1] == "float32,float64"
+        assert command[command.index("--dtypes") + 1] == "float32"
     probe_ops = {
         key
         for key, value in runner.ASCEND_PERFORMANCE_COMMANDS.items()
@@ -342,10 +342,12 @@ def test_complex_delivery_rows_are_capability_skips_not_missing():
     )
     for op in ("gather", "scatter"):
         command = runner.ASCEND_PERFORMANCE_COMMANDS[op]
-        dtypes = command[command.index("--dtypes") + 1]
-        assert "complex64,complex128" in dtypes
+        dtypes = command[command.index("--dtypes") + 1].split(",")
+        assert "complex64" in dtypes
+        assert {"complex128", "float64"}.isdisjoint(dtypes)
     scatter_command = runner.ASCEND_PERFORMANCE_COMMANDS["scatter"]
-    assert scatter_command[scatter_command.index("--dtypes") + 1].endswith(",int8")
+    scatter_dtypes = scatter_command[scatter_command.index("--dtypes") + 1].split(",")
+    assert "int8" in scatter_dtypes
     reason = "Ascend complex gather/scatter capability unavailable: Index unsupported"
     rows = [
         {

@@ -26,8 +26,9 @@ Backend notes:
   asks the runtime for either.
 - SpVV reduces per-block partials in the real compute dtype, then sums that short
   buffer. No atomics, so it needs neither fp16 nor complex atomic support.
-- Ascend's Triton lacks the ``shmem`` extension the generic kernels rely on
-  elsewhere; these operators take a pure torch_npu path there.
+- Ascend uses the row-wise Triton kernels below for supported native dtypes;
+  FP64 still falls back to torch_npu because the current compiler rejects its
+  FP64 vector operations.
 """
 
 from ._common import *
@@ -36,6 +37,12 @@ import time
 
 import triton
 import triton.language as tl
+
+try:
+    from triton.experimental import tle
+except ImportError:
+    tle = None
+
 
 from ._rocm_sparse_cache import TensorPlanCache
 
@@ -49,6 +56,17 @@ AXPBY_VALUE_DTYPES = (
 )
 SPVV_VALUE_DTYPES = AXPBY_VALUE_DTYPES + (torch.int8,)
 _VECTOR_BLOCK = 1024
+_SPVV_TLE_INPUT = 16384
+_SPVV_TLE_SINGLE_INPUT = 8192
+_SPVV_TLE_STREAM_BLOCK = 2048
+_SPVV_TLE_REAL_DTYPES = (torch.float16, torch.float32, torch.int8)
+_SPVV_TLE_DSA = getattr(tle, "dsa", None)
+_SPVV_TLE_AVAILABLE = (
+    getattr(_SPVV_TLE_DSA, "pipeline", None) is not None
+    and getattr(getattr(_SPVV_TLE_DSA, "ascend", None), "UB", None) is not None
+)
+_AXPBY_BLOCK = 256
+_AXPBY_FUSED_BLOCK = 1024
 _MUSA_AXPBY_INDEX_CACHE = TensorPlanCache()
 _ILUVATAR_AXPBY_INDEX_CACHE = TensorPlanCache()
 # Bound only after the CUDA route has validated and launched real operands.
@@ -62,6 +80,7 @@ class PreparedAxpby:
         "values",
         "indices",
         "compute_values",
+        "inverse",
         "workspace",
         "n",
         "compute_dtype",
@@ -71,20 +90,20 @@ class PreparedAxpby:
         "beta",
     )
 
-    def __init__(self, values, indices, y, alpha, beta):
+    def __init__(self, values, indices, y, alpha, beta, inverse=None):
         self.values = values
         self.indices = indices
+        self.inverse = inverse
         self.compute_dtype = _vector_compute_dtype(values.dtype)
         self.compute_values = (
             values.to(self.compute_dtype)
             if self.compute_dtype != values.dtype
             else values
         )
-        self.workspace = (
-            torch.empty(y.shape, dtype=self.compute_dtype, device=y.device)
-            if self.compute_dtype != values.dtype or _is_complex_dtype(values.dtype)
-            else None
-        )
+        self.workspace = torch.empty(y.shape, dtype=self.compute_dtype, device=y.device) if (
+            self.compute_dtype in (torch.float64, torch.complex128)
+            and (self.compute_dtype != values.dtype or _is_complex_dtype(values.dtype))
+        ) else None
         self.n = int(y.numel())
         self.value_dtype = values.dtype
         self.device = values.device
@@ -104,6 +123,8 @@ class PreparedSpvv:
         "device",
         "nnz",
         "op",
+        "sorted_operands",
+        "dense_windows",
     )
 
     def __init__(self, values, indices, op, out_dtype=None):
@@ -115,6 +136,8 @@ class PreparedSpvv:
         self.device = values.device
         self.nnz = int(values.numel())
         self.op = op
+        self.sorted_operands = None
+        self.dense_windows = None
 
 
 def prepare_axpby(values, indices, y, alpha=1.0, beta=1.0, *, validate=True):
@@ -126,12 +149,29 @@ def prepare_axpby(values, indices, y, alpha=1.0, beta=1.0, *, validate=True):
     )
     if not y.is_contiguous():
         raise ValueError("axpby: y must be contiguous (it is updated in place)")
+    prepared_indices = (
+        kernel_idx.to(torch.int64)
+        if values.dtype in (torch.float64, torch.complex128)
+        else kernel_idx
+    )
+    inverse = None
+    if values.dtype not in (torch.float64, torch.complex128):
+        inverse = torch.empty(y.numel(), dtype=torch.int32, device=y.device)
+        if y.numel():
+            _axpby_inverse_init[(triton.cdiv(y.numel(), 2048),)](
+                inverse, y.numel(), BLOCK=2048
+            )
+        if prepared_indices.numel():
+            _axpby_inverse_scatter[(triton.cdiv(prepared_indices.numel(), 1024),)](
+                prepared_indices, inverse, prepared_indices.numel(), BLOCK=1024
+            )
     return PreparedAxpby(
         values.contiguous(),
-        kernel_idx.to(torch.int64).contiguous(),
+        prepared_indices.contiguous(),
         y,
         alpha,
         beta,
+        inverse,
     )
 
 
@@ -143,9 +183,36 @@ def prepare_spvv(values, indices, y, op="non", *, validate=True, out_dtype=None)
     kernel_idx = _validate_sparse_vector(
         values, indices, y, SPVV_VALUE_DTYPES, "spvv", check_range=validate
     )
-    return PreparedSpvv(
-        values.contiguous(), kernel_idx.to(torch.int64).contiguous(), op, out_dtype
+    prepared_indices = (
+        kernel_idx.to(torch.int64)
+        if values.dtype in (torch.float64, torch.complex128)
+        else kernel_idx
     )
+    plan = PreparedSpvv(values.contiguous(), prepared_indices.contiguous(), op, out_dtype)
+    if (
+        _SPVV_TLE_AVAILABLE
+        and (
+            (values.dtype in _SPVV_TLE_REAL_DTYPES and 4096 < plan.nnz <= 65536)
+            or (values.dtype == torch.bfloat16 and 32768 <= plan.nnz <= 65536)
+        )
+        and y.numel() <= min(plan.nnz * 32, 1 << 20)
+        and not plan.indices.is_inference() and not plan.compute_values.is_inference()
+        and not plan.indices.is_neg() and not plan.compute_values.is_neg()
+    ):
+        sorted_indices, order = torch.sort(plan.indices)
+        sorted_values = plan.compute_values.index_select(0, order)
+        plan.sorted_operands = (
+            plan.indices._version, plan.compute_values._version, y.numel(),
+            sorted_indices, sorted_values,
+        )
+        if values.dtype == torch.float32 and plan.nnz >= 8192 and y.numel() >= _SPVV_TLE_INPUT:
+            num_windows = triton.cdiv(y.numel(), _SPVV_TLE_INPUT)
+            edges = torch.arange(num_windows + 1, dtype=sorted_indices.dtype, device=y.device)
+            bounds = torch.searchsorted(sorted_indices, edges * _SPVV_TLE_INPUT, out_int32=True)
+            width = int(bounds.diff().max().item())
+            if 0 < width <= _SPVV_TLE_STREAM_BLOCK:
+                plan.dense_windows = bounds, triton.next_power_of_2(width)
+    return plan
 
 
 def _run_prepared_axpby(prepared, y, alpha=None, beta=None):
@@ -157,22 +224,42 @@ def _run_prepared_axpby(prepared, y, alpha=None, beta=None):
     compute = prepared.compute_dtype
     alpha = prepared.alpha if alpha is None else alpha
     beta = prepared.beta if beta is None else beta
-    if prepared.workspace is None:
-        y.mul_(beta)
-        if values.numel():
-            y.index_add_(0, prepared.indices, values * alpha)
+    if compute in (torch.float64, torch.complex128):
+        if prepared.workspace is None:
+            y.mul_(beta)
+            if values.numel():
+                y.index_add_(0, prepared.indices, values * alpha)
+            return y
+        workspace = prepared.workspace
+        workspace.copy_(y)
+        workspace.mul_(beta)
+        update = values * alpha
+        if _is_complex_dtype(compute):
+            torch.view_as_real(workspace).index_add_(0, prepared.indices, torch.view_as_real(update))
+        else:
+            workspace.index_add_(0, prepared.indices, update)
+        y.copy_(workspace)
         return y
-    workspace = prepared.workspace
-    workspace.copy_(y)
-    workspace.mul_(beta)
-    update = values * alpha
-    if _is_complex_dtype(compute):
-        torch.view_as_real(workspace).index_add_(
-            0, prepared.indices, torch.view_as_real(update)
-        )
-    else:
-        workspace.index_add_(0, prepared.indices, update)
-    y.copy_(workspace)
+    if prepared.n == 0:
+        return y
+    is_complex = _is_complex_dtype(y.dtype)
+    alpha_re, alpha_im = _split_scalar(alpha, is_complex)
+    beta_re, beta_im = _split_scalar(beta, is_complex)
+    if prepared.inverse is not None:
+        if is_complex:
+            _axpby_prepared_complex[(triton.cdiv(prepared.n, _AXPBY_FUSED_BLOCK),)](
+                torch.view_as_real(y).reshape(-1),
+                torch.view_as_real(values).reshape(-1), prepared.inverse, prepared.n,
+                alpha_re, alpha_im, beta_re, beta_im, BLOCK=_AXPBY_FUSED_BLOCK,
+            )
+        else:
+            _axpby_prepared_real[(triton.cdiv(prepared.n, _AXPBY_FUSED_BLOCK),)](
+                y, values, prepared.inverse, prepared.n, alpha_re, beta_re,
+                ACC=tl.float32, BLOCK=_AXPBY_FUSED_BLOCK,
+            )
+        return y
+    _triton_axpby(values, prepared.indices, y, alpha_re, alpha_im, beta_re, beta_im,
+                  workspace=prepared.workspace)
     return y
 
 
@@ -270,6 +357,51 @@ def _scale_complex_kernel(y_ri_ptr, n, beta_re, beta_im, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _axpby_inverse_init(inverse, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(inverse + offs, -1, offs < n)
+
+
+@triton.jit
+def _axpby_inverse_scatter(indices, inverse, nnz, BLOCK: tl.constexpr):
+    entry = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    index = tl.load(indices + entry, entry < nnz, 0)
+    tl.store(inverse + index, entry, entry < nnz)
+
+
+@triton.jit
+def _axpby_prepared_real(y_ptr, x_ptr, inverse, n, alpha, beta, ACC: tl.constexpr,
+                         BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    position = tl.load(inverse + offs, mask, -1)
+    valid = mask & (position >= 0)
+    safe_position = tl.where(valid, position, 0)
+    update = tl.load(x_ptr + safe_position, valid, 0).to(ACC)
+    current = tl.load(y_ptr + offs, mask, 0).to(ACC)
+    tl.store(y_ptr + offs, (alpha * update + beta * current).to(y_ptr.dtype.element_ty), mask)
+
+
+@triton.jit
+def _axpby_prepared_complex(y_ri_ptr, x_ri_ptr, inverse, n, alpha_re, alpha_im,
+                            beta_re, beta_im, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    safe_offs = tl.where(mask, offs, 0)
+    position = tl.load(inverse + safe_offs, mask, -1)
+    valid = mask & (position >= 0)
+    safe_position = tl.where(valid, position, 0)
+    xr = tl.load(x_ri_ptr + 2 * safe_position, valid, 0.0)
+    xi = tl.load(x_ri_ptr + 2 * safe_position + 1, valid, 0.0)
+    yr = tl.load(y_ri_ptr + 2 * safe_offs, mask, 0.0)
+    yi = tl.load(y_ri_ptr + 2 * safe_offs + 1, mask, 0.0)
+    result_re = alpha_re * xr - alpha_im * xi + beta_re * yr - beta_im * yi
+    result_im = alpha_re * xi + alpha_im * xr + beta_re * yi + beta_im * yr
+    tl.store(y_ri_ptr + 2 * safe_offs, result_re, mask)
+    tl.store(y_ri_ptr + 2 * safe_offs + 1, result_im, mask)
+
+
+@triton.jit
 def _axpy_real_kernel(
     y_ptr, x_ptr, idx_ptr, nnz, alpha, COMPUTE: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -294,6 +426,41 @@ def _axpy_complex_kernel(
     yi = tl.load(y_ri_ptr + 2 * idx + 1, mask=mask, other=0.0)
     tl.store(y_ri_ptr + 2 * idx, yr + alpha_re * xr - alpha_im * xi, mask=mask)
     tl.store(y_ri_ptr + 2 * idx + 1, yi + alpha_re * xi + alpha_im * xr, mask=mask)
+
+
+def _triton_axpby(values, indices, y, alpha_re, alpha_im, beta_re, beta_im, *, workspace=None):
+    n, nnz = y.numel(), values.numel()
+    compute = _vector_compute_dtype(y.dtype)
+    target = y
+    if compute != y.dtype:
+        target = workspace if workspace is not None else torch.empty_like(y, dtype=compute)
+        target.copy_(y)
+    is_complex = _is_complex_dtype(y.dtype)
+    if is_complex:
+        target_ri = torch.view_as_real(target).reshape(-1)
+        if (beta_re, beta_im) != (1.0, 0.0) and n:
+            _scale_complex_kernel[(triton.cdiv(n, _AXPBY_BLOCK),)](
+                target_ri, n, beta_re, beta_im, BLOCK=_AXPBY_BLOCK
+            )
+        if nnz:
+            _axpy_complex_kernel[(triton.cdiv(nnz, _AXPBY_BLOCK),)](
+                target_ri, torch.view_as_real(values).reshape(-1), indices, nnz,
+                alpha_re, alpha_im, BLOCK=_AXPBY_BLOCK
+            )
+    else:
+        if beta_re != 1.0 and n:
+            _scale_real_kernel[(triton.cdiv(n, _AXPBY_BLOCK),)](
+                target, n, beta_re, COMPUTE=tl.float64 if compute == torch.float64 else tl.float32,
+                BLOCK=_AXPBY_BLOCK
+            )
+        if nnz:
+            _axpy_real_kernel[(triton.cdiv(nnz, _AXPBY_BLOCK),)](
+                target, values, indices, nnz, alpha_re,
+                COMPUTE=tl.float64 if compute == torch.float64 else tl.float32,
+                BLOCK=_AXPBY_BLOCK
+            )
+    if target is not y:
+        y.copy_(target)
 
 
 @triton.jit
@@ -478,30 +645,33 @@ def flagsparse_axpby(
         if values.numel():
             y.index_add_(0, kernel_idx.to(torch.int64), values * a_re)
     elif _is_ascend_runtime():
-        _torch_axpby(values, kernel_idx, y, complex(a_re, a_im) if is_complex else a_re,
-                     complex(b_re, b_im) if is_complex else b_re)
+        if y.dtype in (torch.float64, torch.complex128):
+            _torch_axpby(values, kernel_idx, y, complex(a_re, a_im) if is_complex else a_re,
+                         complex(b_re, b_im) if is_complex else b_re)
+        else:
+            _triton_axpby(values, kernel_idx, y, a_re, a_im, b_re, b_im)
     else:
         n, nnz = y.numel(), values.numel()
         if is_complex:
             y_ri = torch.view_as_real(y).reshape(-1)
             if (b_re, b_im) != (1.0, 0.0) and n:
-                _scale_complex_kernel[(triton.cdiv(n, _VECTOR_BLOCK),)](
-                    y_ri, n, b_re, b_im, BLOCK=_VECTOR_BLOCK
+                _scale_complex_kernel[(triton.cdiv(n, _AXPBY_BLOCK),)](
+                    y_ri, n, b_re, b_im, BLOCK=_AXPBY_BLOCK
                 )
             if nnz:
                 x_ri = torch.view_as_real(values).reshape(-1)
-                _axpy_complex_kernel[(triton.cdiv(nnz, _VECTOR_BLOCK),)](
-                    y_ri, x_ri, kernel_idx, nnz, a_re, a_im, BLOCK=_VECTOR_BLOCK
+                _axpy_complex_kernel[(triton.cdiv(nnz, _AXPBY_BLOCK),)](
+                    y_ri, x_ri, kernel_idx, nnz, a_re, a_im, BLOCK=_AXPBY_BLOCK
                 )
         else:
             compute = tl.float64 if y.dtype == torch.float64 else tl.float32
             if b_re != 1.0 and n:
-                _scale_real_kernel[(triton.cdiv(n, _VECTOR_BLOCK),)](
-                    y, n, b_re, COMPUTE=compute, BLOCK=_VECTOR_BLOCK
+                _scale_real_kernel[(triton.cdiv(n, _AXPBY_BLOCK),)](
+                    y, n, b_re, COMPUTE=compute, BLOCK=_AXPBY_BLOCK
                 )
             if nnz:
-                _axpy_real_kernel[(triton.cdiv(nnz, _VECTOR_BLOCK),)](
-                    y, values, kernel_idx, nnz, a_re, COMPUTE=compute, BLOCK=_VECTOR_BLOCK
+                _axpy_real_kernel[(triton.cdiv(nnz, _AXPBY_BLOCK),)](
+                    y, values, kernel_idx, nnz, a_re, COMPUTE=compute, BLOCK=_AXPBY_BLOCK
                 )
     if return_time:
         _ACCEL.synchronize()
@@ -525,6 +695,80 @@ def _spvv_real_kernel(
     x = tl.load(x_ptr + offs, mask=mask, other=0).to(ACC)
     y = tl.load(y_ptr + idx, mask=mask, other=0).to(ACC)
     tl.store(part_ptr + pid, tl.sum(x * y, axis=0))
+
+
+@triton.jit
+def _spvv_tle_real_kernel(
+    part_ptr, x_ptr, y_ptr, idx_ptr, nnz, limit, ACC: tl.constexpr,
+    INPUT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Read each needed dense window into UB and gather in the source dtype."""
+    pid = tl.program_id(0)
+    lanes = pid * BLOCK + tl.arange(0, BLOCK)
+    valid = lanes < nnz
+    idx = tl.load(idx_ptr + lanes, valid, 0).to(tl.int32)
+    x = tl.load(x_ptr + lanes, valid, 0).to(ACC)
+    first = tl.min(tl.where(valid, idx, limit), 0) // INPUT
+    last = tl.max(tl.where(valid, idx, 0), 0) // INPUT + 1
+    offsets = tl.arange(0, INPUT)
+    buffer = tle.dsa.alloc([INPUT], y_ptr.dtype.element_ty, tle.dsa.ascend.UB)
+    acc = tl.zeros((BLOCK,), dtype=ACC)
+    for tile in tle.dsa.pipeline(first, last, num_stages=2):
+        start = tile * INPUT
+        local = idx - start
+        take = valid & (local >= 0) & (local < INPUT)
+        tle.dsa.copy(y_ptr + start + offsets, buffer, [tl.minimum(limit - start, INPUT)])
+        dense = tle.dsa.to_tensor(buffer)
+        gathered = tl.gather(dense, tl.where(take, local, 0), 0).to(ACC)
+        acc += tl.where(take, x * gathered, 0)
+    tl.store(part_ptr + pid, tl.sum(acc, 0))
+
+
+@triton.jit
+def _spvv_tle_stream_kernel(
+    result_ptr, x_ptr, y_ptr, idx_ptr, nnz, limit, ACC: tl.constexpr,
+    INPUT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Stream sorted chunks through one vector core and store the scalar directly."""
+    offsets = tl.arange(0, INPUT)
+    lanes = tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK,), dtype=ACC)
+    buffer = tle.dsa.alloc([INPUT], y_ptr.dtype.element_ty, tle.dsa.ascend.UB)
+    for chunk in range(tl.cdiv(nnz, BLOCK)):
+        positions = chunk * BLOCK + lanes
+        valid = positions < nnz
+        idx = tl.load(idx_ptr + positions, valid, 0).to(tl.int32)
+        values = tl.load(x_ptr + positions, valid, 0).to(ACC)
+        first = tl.min(tl.where(valid, idx, limit), 0) // INPUT
+        last = tl.max(tl.where(valid, idx, 0), 0) // INPUT + 1
+        for tile in tle.dsa.pipeline(first, last, num_stages=2):
+            start = tile * INPUT
+            local = idx - start
+            take = valid & (local >= 0) & (local < INPUT)
+            tle.dsa.copy(y_ptr + start + offsets, buffer, [tl.minimum(limit - start, INPUT)])
+            gathered = tl.gather(tle.dsa.to_tensor(buffer), tl.where(take, local, 0), 0).to(ACC)
+            acc += tl.where(take, values * gathered, 0)
+    tl.store(result_ptr, tl.sum(acc, 0))
+
+
+@triton.jit
+def _spvv_tle_window_kernel(
+    output, values, dense, indices, bounds, limit, WINDOW: tl.constexpr, BLOCK: tl.constexpr,
+):
+    offsets = tl.arange(0, WINDOW)
+    lanes = tl.arange(0, BLOCK)
+    buffer = tle.dsa.alloc([WINDOW], tl.float32, tle.dsa.ascend.UB)
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for tile in tle.dsa.pipeline(0, tl.cdiv(limit, WINDOW), num_stages=2):
+        start = tile * WINDOW
+        positions = tl.load(bounds + tile) + lanes
+        valid = positions < tl.load(bounds + tile + 1)
+        index = tl.load(indices + positions, valid, start) - start
+        coeff = tl.load(values + positions, valid, 0)
+        tle.dsa.copy(dense + start + offsets, buffer, [tl.minimum(limit - start, WINDOW)])
+        rhs = tl.gather(tle.dsa.to_tensor(buffer), index, 0)
+        acc += tl.where(valid, coeff * rhs, 0.)
+    tl.store(output, tl.sum(acc, 0))
 
 
 @triton.jit
@@ -556,6 +800,107 @@ def _spvv_complex_finalize(P, Y, N, BLOCK: tl.constexpr):
     tl.store(Y + 1, tl.sum(imag, 0))
 
 
+@triton.jit
+def _spvv_reduce_real(P, Y, N, BLOCK: tl.constexpr, FINAL: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(P + offsets, offsets < N, other=0)
+    total = tl.sum(values, 0)
+    if FINAL:
+        tl.store(Y, total)
+    else:
+        tl.store(Y + tl.program_id(0), total)
+
+
+@triton.jit
+def _spvv_reduce_complex(P, Y, N, BLOCK: tl.constexpr, FINAL: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    real = tl.load(P + 2 * offsets, offsets < N, other=0.)
+    imag = tl.load(P + 2 * offsets + 1, offsets < N, other=0.)
+    real_total = tl.sum(real, 0)
+    imag_total = tl.sum(imag, 0)
+    if FINAL:
+        tl.store(Y, real_total)
+        tl.store(Y + 1, imag_total)
+    else:
+        tl.store(Y + 2 * tl.program_id(0), real_total)
+        tl.store(Y + 2 * tl.program_id(0) + 1, imag_total)
+
+
+def _triton_spvv(values, indices, y, op, compute, sorted_indices=False):
+    nnz = values.numel()
+    n_parts = max(1, triton.cdiv(nnz, _VECTOR_BLOCK))
+    result = torch.empty((), dtype=compute, device=y.device)
+    if _is_ascend_runtime():
+        from ._ascend_index_copy import _run_kernel
+
+        def launch(kernel, blocks, tensors, scalars, constants):
+            _run_kernel(kernel, blocks, tensors, scalars, constants)
+    else:
+        def launch(kernel, blocks, tensors, scalars, constants):
+            kernel[(blocks,)](*tensors, *scalars, *constants)
+
+    complex_compute = _is_complex_dtype(compute)
+    if complex_compute:
+        result_pair = torch.view_as_real(result)
+        if n_parts == 1:
+            partial = result_pair
+        else:
+            partial = torch.empty((n_parts, 2), dtype=_real_dtype(compute), device=y.device)
+        launch(
+            _spvv_complex_kernel,
+            n_parts,
+            (partial, partial, torch.view_as_real(values).reshape(-1),
+             torch.view_as_real(y).reshape(-1), indices),
+            (nnz,),
+            (op == "conj", _VECTOR_BLOCK, True),
+        )
+        if n_parts > 1:
+            current, count = partial, n_parts
+            while count > _VECTOR_BLOCK:
+                next_count = triton.cdiv(count, _VECTOR_BLOCK)
+                reduced = torch.empty((next_count, 2), dtype=_real_dtype(compute), device=y.device)
+                launch(
+                    _spvv_reduce_complex, next_count, (current, reduced), (count,),
+                    (_VECTOR_BLOCK, False),
+                )
+                current, count = reduced, next_count
+            launch(
+                _spvv_reduce_complex, 1, (current, result_pair), (count,),
+                (triton.next_power_of_2(count), True),
+            )
+    else:
+        if n_parts == 1:
+            partial = result
+        else:
+            partial = torch.empty((n_parts,), dtype=compute, device=y.device)
+        acc = {torch.int32: tl.int32, torch.float64: tl.float64}.get(compute, tl.float32)
+        if sorted_indices:
+            launch(
+                _spvv_tle_real_kernel, n_parts, (partial, values, y, indices),
+                (nnz, y.numel()), (acc, _SPVV_TLE_INPUT, _VECTOR_BLOCK),
+            )
+        else:
+            launch(
+                _spvv_real_kernel, n_parts, (partial, values, y, indices), (nnz,),
+                (acc, _VECTOR_BLOCK),
+            )
+        if n_parts > 1:
+            current, count = partial, n_parts
+            while count > _VECTOR_BLOCK:
+                next_count = triton.cdiv(count, _VECTOR_BLOCK)
+                reduced = torch.empty((next_count,), dtype=compute, device=y.device)
+                launch(
+                    _spvv_reduce_real, next_count, (current, reduced), (count,),
+                    (_VECTOR_BLOCK, False),
+                )
+                current, count = reduced, next_count
+            launch(
+                _spvv_reduce_real, 1, (current, result), (count,),
+                (triton.next_power_of_2(count), True),
+            )
+    return result
+
+
 def _torch_spvv(values, indices, y, op, compute=None):
     compute = compute or _vector_compute_dtype(values.dtype)
     idx = indices.to(torch.int64)
@@ -579,12 +924,62 @@ def _torch_spvv(values, indices, y, op, compute=None):
     return (lhs * gathered).sum(dtype=compute)
 
 
+def _spvv_use_single_tle_tile(values, indices, dense):
+    """Keep the complete dot on one vector core when the dense span is short."""
+    nnz = values.numel()
+    return (
+        _SPVV_TLE_AVAILABLE and dense.dtype in _SPVV_TLE_REAL_DTYPES
+        and _VECTOR_BLOCK <= nnz <= 4096 and 0 < dense.numel() <= nnz * 32
+        and not (values.is_neg() or indices.is_neg() or dense.is_neg())
+        and dense.data_ptr() % 32 == 0
+    )
+
+
+def _spvv_tle_scalar(kernel, values, indices, dense, nnz, compute, window, block):
+    from ._ascend_index_copy import _run_kernel
+
+    result = torch.empty((), dtype=compute, device=dense.device)
+    acc = tl.int32 if compute == torch.int32 else tl.float32
+    _run_kernel(kernel, 1, (result, values, dense, indices), (nnz, dense.numel()), (acc, window, block))
+    return result
+
+
 def _run_prepared_spvv(prepared, y):
     if y.device != prepared.device or y.dtype != prepared.value_dtype:
         raise ValueError("y must match the prepared SpVV operands")
     if y.ndim != 1:
         raise ValueError("y must be a 1D vector")
     values = prepared.compute_values
+    if prepared.compute_dtype not in (torch.float64, torch.complex128):
+        dense = y.contiguous()
+        if _spvv_use_single_tle_tile(values, prepared.indices, dense):
+            return _spvv_tle_scalar(
+                _spvv_tle_real_kernel, values, prepared.indices, dense, prepared.nnz,
+                prepared.compute_dtype, _SPVV_TLE_SINGLE_INPUT, triton.next_power_of_2(prepared.nnz),
+            )
+        if prepared.sorted_operands is not None:
+            index_version, value_version, size, sorted_indices, sorted_values = prepared.sorted_operands
+            if (y.numel() == size and not y.is_neg() and dense.data_ptr() % 32 == 0
+                    and prepared.indices._version == index_version and values._version == value_version):
+                if prepared.dense_windows is not None:
+                    from ._ascend_index_copy import _run_kernel
+
+                    bounds, block = prepared.dense_windows
+                    output = torch.empty((), dtype=torch.float32, device=dense.device)
+                    _run_kernel(
+                        _spvv_tle_window_kernel, 1, (output, sorted_values, dense, sorted_indices, bounds),
+                        (size,), (_SPVV_TLE_INPUT, block),
+                    )
+                    return output
+                if dense.dtype in _SPVV_TLE_REAL_DTYPES:
+                    return _spvv_tle_scalar(
+                        _spvv_tle_stream_kernel, sorted_values, sorted_indices, dense, prepared.nnz,
+                        prepared.compute_dtype, _SPVV_TLE_INPUT, _SPVV_TLE_STREAM_BLOCK,
+                    )
+                return _triton_spvv(
+                    sorted_values, sorted_indices, dense, prepared.op, prepared.compute_dtype, sorted_indices=True,
+                )
+        return _triton_spvv(values, prepared.indices, dense, prepared.op, prepared.compute_dtype)
     gathered = y.index_select(0, prepared.indices)
     lhs = values.conj() if prepared.op == "conj" and values.is_complex() else values
     return (lhs * gathered.to(prepared.compute_dtype)).sum(dtype=prepared.compute_dtype)
@@ -717,9 +1112,9 @@ def flagsparse_spvv(
         else:
             result = torch.dot(lhs, rhs)
     elif _is_ascend_runtime():
-        if kernel_idx.dtype != torch.int64:
-            kernel_idx = kernel_idx.to(torch.int64).contiguous()
-        result = _torch_spvv(values, kernel_idx, y, op, compute)
+        result = (_torch_spvv(values, kernel_idx, y, op, compute)
+                  if compute in (torch.float64, torch.complex128)
+                  else _triton_spvv(values, kernel_idx, y, op, compute))
     else:
         nnz = values.numel()
         n_parts = max(1, triton.cdiv(nnz, _VECTOR_BLOCK))

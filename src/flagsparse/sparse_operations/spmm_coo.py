@@ -778,6 +778,7 @@ class PreparedCooSpmmRoute:
         "full_row_ptr",
         "ascend_runner",
         "ascend_fp64_plan",
+        "ascend_rows_cache",
     )
 
     def __init__(
@@ -816,6 +817,16 @@ class PreparedCooSpmmRoute:
             _prepare_ascend_fp64_spmm(data, row, col, self.shape)
             if _is_ascend_runtime() else None
         )
+        self.ascend_rows_cache = None
+        if _is_ascend_runtime() and self.output_dtype in (
+            torch.float32, torch.float16, torch.bfloat16, torch.complex64,
+        ):
+            from . import _ascend_spmm_rows
+
+            self.ascend_rows_cache = _ascend_spmm_rows.prepared_topology_cache()
+            _ascend_spmm_rows.coo_topology(
+                row, col, self.n_rows, sorted_rows=True, cache=self.ascend_rows_cache,
+            )
         if _is_iluvatar_runtime() and self.alg in ("auto", "coo_rowrun"):
             # The BI-V rowrun route writes every output row, including empty ones,
             # so its prepared calls can allocate C without a separate zero fill.
@@ -1370,6 +1381,12 @@ def _prepare_spmm_coo_inputs(data, row, col, B, shape, dense_layout="row"):
     data = data.contiguous()
     row = row.contiguous()
     col = col.contiguous()
+    if _is_ascend_runtime() and data.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.complex64):
+        from . import _ascend_spmx
+
+        if _ascend_spmx.fits_narrow(data, B, n_rows, row, col) and not B.is_neg():
+            B = _materialize_dense_layout(B, dense_layout)
+        return data, row, col, B, n_rows, n_cols, int(B.shape[1])
     B = _materialize_dense_layout(B, dense_layout)
 
     kernel_row = row.to(torch.int32) if row.dtype == torch.int64 else row
@@ -1842,6 +1859,11 @@ def _spmm_coo_ascend_scatter(
     """C = A @ B for a COO A, as a single index_add over the nonzeros."""
     dense_layout = _normalize_dense_layout(dense_layout)
     dtype = data.dtype if output_dtype is None else output_dtype
+    if _is_ascend_runtime() and dtype == data.dtype:
+        from . import _ascend_spmx
+
+        if _ascend_spmx.can_run(data, B, n_rows):
+            return _ascend_spmx.run(data, row, col, B, n_rows, dense_layout=dense_layout, out=out)
     if n_rows == 0 or n_dense_cols == 0 or data.numel() == 0:
         C = _zeros_dense_layout((n_rows, n_dense_cols), dtype, data.device, dense_layout)
         if out is not None:
@@ -2010,6 +2032,8 @@ def _prepare_spmm_coo_matrix(data, row, col, shape):
             raise ValueError(
                 "column indices exceed the int32 range supported by the Triton kernel"
             )
+    if _is_ascend_runtime() and data.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.complex64):
+        return data.contiguous(), row.contiguous(), col.contiguous(), (n_rows, n_cols)
     kernel_row = (
         row.contiguous().to(torch.int32)
         if row.dtype == torch.int64
@@ -2043,6 +2067,13 @@ def _validate_spmm_coo_route_runtime_inputs(prepared, B, dense_layout, *, wide=T
         if not wide or prepared.compute_dtype == prepared.output_dtype
         else B.to(prepared.compute_dtype)
     )
+    if _is_ascend_runtime() and B_compute.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.complex64):
+        from . import _ascend_spmx
+
+        if B_compute.is_neg() or not _ascend_spmx.fits_narrow(
+            prepared.data, B_compute, prepared.n_rows, prepared.row, prepared.col,
+        ):
+            return B_compute
     return _materialize_dense_layout(B_compute, dense_layout)
 
 
@@ -2061,6 +2092,54 @@ def _run_spmm_coo_rowrun_route(
         prepared, B, dense_layout, wide=not (use_gather or use_biv_half)
     )
     if _is_ascend_runtime():
+        from . import _ascend_mixed, _ascend_spmm_rows, _ascend_spmx
+
+        use_half_rows = (prepared.output_dtype in (torch.float16, torch.bfloat16)
+                         and _ascend_mixed.can_run(prepared.data, B, prepared.n_rows, torch.float32,
+                                                   prepared.row, prepared.col))
+        if not use_half_rows and prepared.output_dtype in (torch.float16, torch.bfloat16):
+            if timing:
+                _ACCEL.synchronize()
+                start = time.perf_counter()
+            result = _ascend_mixed.scatter_product(
+                prepared.data, prepared.row, prepared.col, B, prepared.n_rows,
+                torch.float32, prepared.output_dtype, coordinate=True, dense_layout=dense_layout, out=out,
+            )
+            if result is not None:
+                if timing:
+                    _ACCEL.synchronize()
+                return result, {"alg": "coo_ascend_scatter", "op": prepared.op,
+                                "compute_ms": (time.perf_counter() - start) * 1000.0 if timing else None,
+                                "execution_path": "triton", "implementation": "ascend_spmx_scatter"}
+        if (use_half_rows or (prepared.data.dtype == prepared.output_dtype
+                             and _ascend_spmx.can_run(prepared.data, B, prepared.n_rows))):
+            if timing:
+                _ACCEL.synchronize()
+                start = time.perf_counter()
+            use_rows = use_half_rows or (
+                _ascend_spmm_rows.supports(prepared.data, B)
+                and _ascend_spmx.fits_narrow(prepared.data, B, prepared.n_rows, prepared.row, prepared.col)
+            )
+            if use_rows:
+                cols, ptr, order = _ascend_spmm_rows.coo_topology(
+                    prepared.row, prepared.col, prepared.n_rows,
+                    cache=prepared.ascend_rows_cache,
+                )
+                result = _ascend_spmm_rows.run_rows(
+                    prepared.data, cols, ptr, B, prepared.n_rows, order=order,
+                    dense_layout=dense_layout, out=out, result_dtype=prepared.output_dtype,
+                )
+            else:
+                result = _ascend_spmx.run(
+                    prepared.data, prepared.row, prepared.col, B, prepared.n_rows,
+                    dense_layout=dense_layout, out=out,
+                )
+            if timing:
+                _ACCEL.synchronize()
+            elapsed = (time.perf_counter() - start) * 1000.0 if timing else None
+            return result, {"alg": "coo_ascend_scatter", "op": prepared.op,
+                            "compute_ms": elapsed, "execution_path": "triton",
+                            "implementation": "ascend_spmm_rows" if use_rows else "ascend_spmx_scatter"}
         native = _run_ascend_fp64_spmm(
             prepared, B, dense_layout, timing=timing, out=out
         )
@@ -2591,8 +2670,9 @@ def prepare_spmm_coo_route(data, row, col, shape, *, op="non", alg="auto"):
             canonical_col,
             shape[1],
         )
-    canonical_row = canonical_row.to(torch.int32)
-    canonical_col = canonical_col.to(torch.int32)
+    if not (_is_ascend_runtime() and output_dtype in (torch.float16, torch.bfloat16, torch.float32, torch.complex64)):
+        canonical_row = canonical_row.to(torch.int32)
+        canonical_col = canonical_col.to(torch.int32)
     seg_starts = _seg_starts_from_sorted_rows(
         canonical_row, int(canonical_data.numel()), canonical_data.device
     )
@@ -2883,21 +2963,50 @@ def _run_spmm_coo_route(
             if _is_ascend_runtime()
             else native_data.dtype
         )
-        data_compute = (
-            native_data
-            if compute_dtype == native_data.dtype
-            else native_data.to(compute_dtype)
-        )
-        B_compute = native_B if compute_dtype == native_B.dtype else native_B.to(compute_dtype)
         if do_timing:
             _ACCEL.synchronize()
             compute_start = time.perf_counter()
-        C = _run_ascend_fp64_spmm_once(
-            data_compute, native_row, native_col, B_compute, shape,
-            out=out, dense_layout=dense_layout,
-        )
-        used_native_fp64 = C is not None
+        use_rows = use_triton = False
+        if _is_ascend_runtime():
+            from . import _ascend_mixed, _ascend_spmm_rows, _ascend_spmx
+
+            use_half_rows = (native_data.dtype in (torch.float16, torch.bfloat16)
+                             and _ascend_mixed.can_run(native_data, native_B, n_rows, torch.float32,
+                                                       native_row, native_col))
+            use_triton = use_half_rows or (native_data.dtype == compute_dtype
+                                          and _ascend_spmx.can_run(native_data, native_B, n_rows))
+            use_rows = use_half_rows or (
+                use_triton and _ascend_spmm_rows.supports(native_data, native_B)
+                and _ascend_spmx.fits_narrow(native_data, native_B, n_rows, native_row, native_col)
+            )
+        if use_rows:
+            cols, ptr, order = _ascend_spmm_rows.coo_topology(
+                native_row, native_col, n_rows, sources=(row, col),
+            )
+            C = _ascend_spmm_rows.run_rows(
+                native_data, cols, ptr, native_B, n_rows, order=order,
+                dense_layout=dense_layout, out=out, result_dtype=native_data.dtype,
+            )
+        elif use_triton:
+            C = _ascend_spmx.run(native_data, native_row, native_col, native_B, n_rows,
+                                 dense_layout=dense_layout, out=out)
+        elif _is_ascend_runtime() and native_data.dtype in (torch.float16, torch.bfloat16):
+            C = _ascend_mixed.scatter_product(
+                native_data, native_row, native_col, native_B, n_rows, torch.float32, native_data.dtype,
+                coordinate=True, dense_layout=dense_layout, out=out,
+            )
+            use_triton = C is not None
+        else:
+            data_compute = native_data if compute_dtype == native_data.dtype else native_data.to(compute_dtype)
+            B_compute = native_B if compute_dtype == native_B.dtype else native_B.to(compute_dtype)
+            C = _run_ascend_fp64_spmm_once(
+                data_compute, native_row, native_col, B_compute, shape,
+                out=out, dense_layout=dense_layout,
+            )
+        used_native_fp64 = C is not None and not use_triton
         if C is None:
+            data_compute = native_data if compute_dtype == native_data.dtype else native_data.to(compute_dtype)
+            B_compute = native_B if compute_dtype == native_B.dtype else native_B.to(compute_dtype)
             C = _spmm_coo_ascend_scatter(
                 data_compute,
                 native_row,
@@ -2924,7 +3033,11 @@ def _run_spmm_coo_route(
                 "dense_layout": dense_layout,
                 "output_layout": _dense_layout_name(C),
             }
-            if used_native_fp64:
+            if use_triton:
+                meta.update(execution_path="triton", implementation=(
+                    "ascend_spmm_rows" if use_rows else "ascend_spmx_scatter"
+                ))
+            elif used_native_fp64:
                 meta.update(execution_path="native", implementation="cann_sparse_tensor_dense_matmul_fp64")
             return (C, op_total_ms, meta) if return_time else (C, meta)
         return (C, op_total_ms) if return_time else C

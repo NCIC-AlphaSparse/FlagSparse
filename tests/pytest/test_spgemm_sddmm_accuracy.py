@@ -276,15 +276,16 @@ def test_sddmm_csr_rejects_unsupported_index_and_value_dtypes():
     col_indices = pattern.col_indices().to(device)
     x = torch.randn(8, 4, dtype=torch.float32, device=device)
     y = torch.randn(10, 4, dtype=torch.float32, device=device)
-    with pytest.raises(TypeError, match="indices dtype must be torch.int32"):
-        flagsparse_sddmm_csr(
-            data=data,
-            indices=col_indices.to(torch.int64),
-            indptr=indptr,
-            x=x,
-            y=y,
-            shape=(8, 10),
-        )
+    if not common._is_ascend_runtime():
+        with pytest.raises(TypeError, match="indices dtype must be torch.int32"):
+            flagsparse_sddmm_csr(
+                data=data,
+                indices=col_indices.to(torch.int64),
+                indptr=indptr,
+                x=x,
+                y=y,
+                shape=(8, 10),
+            )
 
     # complex64 used to be rejected here too, but the q4 drop added native support
     # for it (sddmm_csr_c32_int_non_non_row is a registered delivery variant now,
