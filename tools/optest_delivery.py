@@ -11,6 +11,7 @@ import json
 import os
 from contextlib import nullcontext
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -41,6 +42,18 @@ def _read_parent_results(output_dir, parents, delivery_dir):
         if (phase_file := delivery_dir / f"{op}.json").is_file():
             performance = json.loads(phase_file.read_text(encoding="utf-8"))
             performance["data_file"] = parent["performance"].get("data_file")
+            if os.environ.get("FLAGSPARSE_BACKEND", "").strip().lower() == "ascend":
+                for key, name in (
+                    ("data_path", "performance.csv"),
+                    ("stdout_log_path", "benchmark_stdout.log"),
+                    ("stderr_log_path", "benchmark_stderr.log"),
+                ):
+                    source = performance.get(key)
+                    if source and Path(source).is_file():
+                        destination = output_dir / op / name
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        copyfile(source, destination)
+                        performance[key] = str(destination)
         yield {"operator": op, "accuracy": accuracy, "performance": performance}
 
 

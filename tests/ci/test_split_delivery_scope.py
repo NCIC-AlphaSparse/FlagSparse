@@ -197,17 +197,17 @@ def test_the_delivery_scope_still_flags_a_delivery_variant_with_no_row(tmp_path)
     path = tmp_path / "spmv_benchmark.json"
     doc = json.loads(path.read_text())
     doc["result"] = [
-        r for r in doc["result"] if not (r["format"] == "coo" and r["dtype"] == "f64")
+        r for r in doc["result"] if not (r["format"] == "coo" and r["dtype"] == "f32")
     ]
     path.write_text(json.dumps(doc), encoding="utf-8")
     out = _check(tmp_path, "delivery")
-    assert "NOT MEASURED" in out and "spmv_coo" in out and "f64" in out
+    assert "NOT MEASURED" in out and "spmv_coo" in out and "f32" in out
 
 
 def test_declared_delivery_variants_are_the_registered_ones():
     manifest = yaml.safe_load((CAPI / "conf" / "operators.yaml").read_text())
     declared = check_manifest.declared_variants(manifest, "delivery")
-    assert len(declared) == 20
+    assert len(declared) == 11
     assert {op_id for op_id, _fmt, _dtype in declared} == {
         "gather",
         "scatter",

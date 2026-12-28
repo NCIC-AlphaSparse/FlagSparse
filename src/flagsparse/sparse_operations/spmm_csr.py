@@ -1133,6 +1133,42 @@ def _run_spmm_csr_base_route_impl(
     if not _is_ascend_runtime():
         B = _materialize_dense_layout(B, dense_layout)
     if _is_ascend_runtime():
+        from . import _ascend_mixed, _ascend_spmm_rows, _ascend_spmx
+
+        use_half_rows = (prepared.data.dtype == B.dtype
+                         and prepared.data.dtype in (torch.float16, torch.bfloat16)
+                         and _ascend_mixed.can_run(prepared.data, B, prepared.n_rows, torch.float32,
+                                                   prepared.kernel_indices, prepared.kernel_indptr))
+        use_half_scatter = (not use_half_rows and prepared.data.dtype == B.dtype
+                            and prepared.data.dtype in (torch.float16, torch.bfloat16)
+                            and _ascend_mixed.can_run(prepared.data, B, prepared.n_rows, torch.float32,
+                                                      prepared.kernel_indices, prepared.kernel_indptr,
+                                                      allow_negative=True, allow_wide=True))
+        if use_half_rows or use_half_scatter or _ascend_spmx.can_run(prepared.data, B, prepared.n_rows):
+            if timing:
+                _ACCEL.synchronize()
+                start = time.perf_counter()
+            use_rows = use_half_rows or (
+                _ascend_spmm_rows.supports(prepared.data, B)
+                and _ascend_spmx.fits_narrow(prepared.data, B, prepared.n_rows,
+                                            prepared.kernel_indices, prepared.kernel_indptr)
+            )
+            if use_rows:
+                result = _ascend_spmm_rows.run_rows(
+                    prepared.data, prepared.kernel_indices, prepared.kernel_indptr, B,
+                    prepared.n_rows, dense_layout=dense_layout, out=out,
+                )
+            else:
+                result = _ascend_spmx.run(
+                    prepared.data, prepared.kernel_indptr, prepared.kernel_indices, B,
+                    prepared.n_rows, major_size=prepared.n_rows, major_ids=prepared.ascend_row_ids,
+                    dense_layout=dense_layout, out=out,
+                )
+            if timing:
+                _ACCEL.synchronize()
+            elapsed = (time.perf_counter() - start) * 1000.0 if timing else None
+            return result, {"compute_ms": elapsed, "execution_path": "triton",
+                            "implementation": "ascend_spmm_rows" if use_rows else "ascend_spmx_scatter"}
         native = _run_ascend_fp64_spmm(
             prepared, B, dense_layout, timing=timing, out=out
         )
@@ -4863,8 +4899,22 @@ def flagsparse_spmm_csr(
             raise ValueError("invalid CSR dimensions")
         if B.dtype != data.dtype or B.device != data.device:
             raise ValueError("B must match sparse input dtype and device")
-        row_ids = _ascend_csr_row_ids(indptr, n_rows)
-        cols = indices.to(torch.int64)
+        use_triton = False
+        if _is_ascend_runtime():
+            from . import _ascend_mixed, _ascend_spmm_rows, _ascend_spmx
+
+            use_triton = _ascend_spmx.can_run(data, B, n_cols if _spmm_op_transposes(op_code) else n_rows)
+        use_half_rows = (data.dtype in (torch.float16, torch.bfloat16) and _is_ascend_runtime()
+                         and _ascend_mixed.can_run(data, B, n_cols if _spmm_op_transposes(op_code) else n_rows,
+                                                   torch.float32, indices, indptr))
+        use_triton = use_triton or (
+            not use_half_rows and data.dtype in (torch.float16, torch.bfloat16) and _is_ascend_runtime()
+            and _ascend_mixed.can_run(data, B, n_cols if _spmm_op_transposes(op_code) else n_rows,
+                                      torch.float32, indices, indptr, allow_negative=True, allow_wide=True)
+        )
+        if not (use_triton or use_half_rows):
+            row_ids = _ascend_csr_row_ids(indptr, n_rows)
+            cols = indices.to(torch.int64)
         transposed = _spmm_op_transposes(op_code)
         expected = n_rows if transposed else n_cols
         if B.shape[0] != expected:
@@ -4880,13 +4930,39 @@ def flagsparse_spmm_csr(
         if ascend_timed:
             _ACCEL.synchronize()
         t0 = time.perf_counter()
-        native_rows, native_cols = (cols, row_ids) if transposed else (row_ids, cols)
-        native_shape = (n_cols, n_rows) if transposed else (n_rows, n_cols)
-        out_mat = _run_ascend_fp64_spmm_once(
-            data, native_rows, native_cols, B, native_shape,
-            sort_rows=transposed, out=out,
-        )
-        used_native_fp64 = out_mat is not None
+        use_rows = (use_triton and _ascend_spmm_rows.supports(data, B)
+                    and _ascend_spmx.fits_narrow(
+                        data, B, max(n_rows, n_cols), indices, indptr
+                    ))
+        if use_half_rows:
+            out_mat = _ascend_mixed.compressed(
+                data, indices, indptr, B, (n_rows, n_cols), transpose=transposed,
+                acc_dtype=torch.float32, result_dtype=data.dtype,
+            )
+        elif use_rows and transposed:
+            row_data = data.conj() if op_code == SPMM_OP_CONJ_TRANS else data
+            out_mat = _ascend_mixed.compressed(
+                row_data, indices, indptr, B, (n_rows, n_cols), transpose=True,
+                acc_dtype=torch.float32, result_dtype=data.dtype,
+            )
+        elif use_rows:
+            out_mat = _ascend_spmm_rows.run_rows(
+                data, indices, indptr, B, n_rows, out=out,
+            )
+        elif use_triton:
+            out_mat = _ascend_spmx.run(
+                data, indptr, indices, B, n_cols if transposed else n_rows,
+                major_size=n_rows, swap=transposed, conjugate=op_code == SPMM_OP_CONJ_TRANS,
+                out=out,
+            )
+        else:
+            native_rows, native_cols = (cols, row_ids) if transposed else (row_ids, cols)
+            native_shape = (n_cols, n_rows) if transposed else (n_rows, n_cols)
+            out_mat = _run_ascend_fp64_spmm_once(
+                data, native_rows, native_cols, B, native_shape,
+                sort_rows=transposed, out=out,
+            )
+            used_native_fp64 = out_mat is not None
         if out_mat is None:
             if transposed:
                 out_mat = torch.zeros((n_cols, B.shape[1]), device=data.device, dtype=data.dtype)
@@ -4910,7 +4986,11 @@ def flagsparse_spmm_csr(
                 "op_total_ms": elapsed,
                 "op": _spmm_op_to_name(op_code),
             }
-            if used_native_fp64:
+            if use_triton or use_half_rows:
+                meta.update(execution_path="triton", implementation=(
+                    "ascend_spmm_rows" if (use_rows or use_half_rows) else "ascend_spmx_scatter"
+                ))
+            elif used_native_fp64:
                 meta.update(execution_path="native", implementation="cann_sparse_tensor_dense_matmul_fp64")
             return (out_mat, elapsed, meta) if return_time else (out_mat, meta)
         return (out_mat, elapsed) if return_time else out_mat

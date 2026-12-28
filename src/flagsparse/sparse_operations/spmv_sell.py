@@ -728,11 +728,15 @@ def flagsparse_spmv_sell(
         names = ", ".join(str(d).replace("torch.", "") for d in allowed)
         raise TypeError(f"{values.dtype} SELL SpMV can write: {names}")
     acc_dtype = _sell_acc_dtype(values.dtype, out_dtype)
-    if not cached_musa:
+    ascend_triton_dtype = _is_ascend_runtime() and values.dtype not in (torch.float64, torch.complex128)
+    if ascend_triton_dtype:
+        cols, offsets = col_indices, slice_offsets
+    elif not cached_musa:
         values = values.contiguous()
         cols = col_indices.contiguous()
         offsets = slice_offsets.contiguous()
-    x = x.contiguous()
+    if not ascend_triton_dtype:
+        x = x.contiguous()
 
     if return_time and not cached_musa:
         _ACCEL.synchronize()
@@ -908,8 +912,17 @@ def flagsparse_spmv_sell(
                                cols, offsets, torch.view_as_real(x.resolve_conj()))
                 _launch_musa_spmv(kernel, grid, tensors, (n_rows,), constants)
     elif _is_ascend_runtime():
-        y = _torch_spmv_sell(values, cols, offsets, x, n_rows, slice_size, acc_dtype)
-        y = y if y.dtype == out_dtype else y.to(out_dtype)
+        from . import _ascend_spmx
+
+        if _ascend_spmx.can_run_sell(values, cols, offsets, x, n_rows, out_dtype):
+            y = _ascend_spmx.run_sell(values, cols, offsets, x, n_rows, slice_size, result_dtype=out_dtype)
+            if out is not None:
+                from ._ascend_index_copy import _write_output_vector
+
+                y = _write_output_vector(y, out)
+        else:
+            y = _torch_spmv_sell(values, cols, offsets, x, n_rows, slice_size, acc_dtype)
+            y = y if y.dtype == out_dtype else y.to(out_dtype)
     else:
         # Reuse a caller-provided output directly.  This keeps prepared
         # benchmark calls symmetric with cuSPARSE's preallocated DnVec and
@@ -1428,11 +1441,12 @@ def prepare_spmv_sell(
     p.device, p.value_dtype, p.out_dtype = values.device, values.dtype, out_dtype
     p.acc_dtype = _sell_acc_dtype(values.dtype, out_dtype)
     p.route = route
-    p.values = values.contiguous()
-    p.cols = col_indices.contiguous()
-    p.offsets = slice_offsets.contiguous()
     if route == "call" and _is_ascend_runtime():
         p.values, p.cols, p.offsets = values, col_indices, slice_offsets
+    else:
+        p.values = values.contiguous()
+        p.cols = col_indices.contiguous()
+        p.offsets = slice_offsets.contiguous()
     p.n_values = int(values.numel())
     for name in ("sigma", "sigma_request", "c", "group", "num_warps", "k", "paired", "reorder",
                  "reorder_request", "x_order", "x_buf", "y_buf", "y_order", "sell_values", "kernel_values",
@@ -1445,7 +1459,7 @@ def prepare_spmv_sell(
         if k is not None and int(k) != 1:
             raise ValueError("k > 1 needs route='sigma'")
         p.k = 1
-        if _is_ascend_runtime():
+        if _is_ascend_runtime() and p.value_dtype in (torch.float64, torch.complex128):
             _install_sell_call(p)
         return p
 
@@ -1651,6 +1665,26 @@ def spmv_sell_prepared(prepared, x, *, out=None, return_time=False):
         raise ValueError("out shape/dtype/device must match the prepared SELL result")
     if p.route == "call":
         if _is_ascend_runtime():
+            from . import _ascend_spmx
+
+            if _ascend_spmx.can_run_sell(p.values, p.cols, p.offsets, x, p.n_rows, p.out_dtype):
+                if return_time:
+                    _ACCEL.synchronize()
+                    start = time.perf_counter()
+                result = _ascend_spmx.run_sell(
+                    p.values, p.cols, p.offsets, x, p.n_rows, p.slice_size, result_dtype=p.out_dtype,
+                )
+                p.ascend_meta = {"execution_path": "triton", "implementation": "ascend_sell"}
+                if out is not None:
+                    from ._ascend_index_copy import _write_output_vector
+
+                    result = _write_output_vector(result, out)
+                if return_time:
+                    _ACCEL.synchronize()
+                    return result, (time.perf_counter() - start) * 1000.0
+                return result
+            if p.versions is None:
+                _install_sell_call(p)
             _refresh_sell_call(p)
         if p.ascend_csr_plan is not None:
             from . import mixed_spmx

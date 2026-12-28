@@ -1057,7 +1057,7 @@ def _native_unique(columns, lengths, source_positions, order):
     return positions, compact, ends.int(), counts
 
 
-def prepare(prepared):
+def prepare(prepared, *, reusable=True):
     from ._spgemm_ascend import MAX_PROGRAMS
 
     plan = prepared.ascend_plan
@@ -1124,7 +1124,8 @@ def prepare(prepared):
         grid = min(8192, MAX_PROGRAMS, rows.numel())
         _finalize[(grid,)](compact, rows, pointer, output_columns, rows.numel(), grid, block,
                            multibuffer=False)
-        if rows.numel() >= 16384 and block <= (128 if prepared.a_data.dtype.is_complex else 1024):
+        max_scheduled_block = 1024 if reusable and not prepared.a_data.dtype.is_complex else 128
+        if rows.numel() >= 16384 and block <= max_scheduled_block:
             reduction_schedules.append(_prepare_schedule(columns, rows, pointer, MAX_PROGRAMS))
         else:
             reduction_schedules.append(None)
@@ -1138,7 +1139,7 @@ def prepare(prepared):
                 reduction_counts=reduction_counts, reduction_schedules=reduction_schedules, output_map=output_map)
 
 
-def compute(prepared, plan):
+def compute(prepared, plan, *, copy_structure=True):
 
     padded = _padded_gather(prepared, plan['width'], True, plan['max_programs']) if plan['groups'] else None
     complex_values = prepared.a_data.dtype.is_complex
@@ -1270,6 +1271,8 @@ def compute(prepared, plan):
             output = torch.view_as_complex(output.view(-1, 2))
     elif complex_values:
         output = torch.view_as_complex(torch.stack((output[0], output[1]), dim=1))
-    columns, pointer = plan['columns'].clone(), plan['pointer'].clone()
+    columns, pointer = plan['columns'], plan['pointer']
+    if copy_structure:
+        columns, pointer = columns.clone(), pointer.clone()
     torch.npu.synchronize()
     return output, columns, pointer

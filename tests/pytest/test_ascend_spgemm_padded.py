@@ -26,6 +26,30 @@ def prepare_candidate(first, second):
     return prepared, _spgemm_ascend_padded.prepare(prepared)
 
 
+def test_oneshot_skips_wide_fp32_schedule_but_prepared_reuses_it(device, monkeypatch):
+    rows, width = 16384, 129
+    first = (torch.ones(rows, device=device), torch.zeros(rows, device=device, dtype=torch.int32),
+             torch.arange(rows + 1, device=device), (rows, 1))
+    cols = torch.arange(width, device=device, dtype=torch.int32) // 2
+    second = (torch.ones(width, device=device), cols, torch.tensor([0, width], device=device), (1, 65))
+    plan = fs.prepare_spgemm_csr(*first, *second)
+    assert any(item is not None for item in plan.ascend_plan['padded']['reduction_schedules'])
+
+    def unexpected_schedule(*args):
+        pytest.fail('one-shot wide FP32 call or prepared replay rebuilt a schedule')
+
+    monkeypatch.setattr(_spgemm_ascend_padded, '_prepare_schedule', unexpected_schedule)
+    fresh = fs.flagsparse_spgemm_csr(*first, *second)
+    expected = torch.full((rows, 65), 2.)
+    expected[:, -1] = 1.
+    torch.testing.assert_close(fresh[0].cpu().reshape_as(expected), expected)
+    torch.testing.assert_close(fresh[1].cpu().reshape_as(expected), torch.arange(65, dtype=torch.int32).expand(rows, -1))
+    torch.testing.assert_close(fresh[2].cpu(), torch.arange(rows + 1) * 65)
+    second[0].mul_(2)
+    reused = fs.flagsparse_spgemm_csr(prepared=plan)
+    torch.testing.assert_close(reused[0].cpu().reshape_as(expected), expected * 2)
+
+
 @pytest.mark.parametrize('dtype', [torch.float32, torch.complex64])
 @pytest.mark.parametrize('products', [1, 17, 65, 129])
 def test_padded_spgemm_row_boundaries_and_duplicate_columns(device, dtype, products):

@@ -88,7 +88,14 @@ def main():
         else DEFAULT_ACCURACY_DTYPES
     )
     dtype_names = [x.strip() for x in (args.dtypes or default_dtypes).split(',') if x.strip()]
-    payload = {}
+    q4_variants = [item.strip() for item in args.q4_variants.split(',') if item.strip()]
+    if q4_variants:
+        import torch
+
+        torch.npu.set_device(args.device)
+        payload = _run_q4_variants(q4_variants)
+    else:
+        payload = {}
     for dtype in dtype_names:
         items = run(
             Case(64, 96, 256, 16, dtype),
@@ -96,6 +103,7 @@ def main():
             1,
             device_id=args.device,
             op=args.op,
+            accuracy_only=True,
         )
         item = next((x for x in items if x.get('op') == args.op and x.get('dtype') == dtype), None)
         key = f'{args.op}[{dtype}]'
@@ -128,11 +136,6 @@ def main():
             ),
             'opname': [args.op],
         }
-    q4_variants = [
-        item.strip() for item in args.q4_variants.split(',') if item.strip()
-    ]
-    if q4_variants:
-        payload.update(_run_q4_variants(q4_variants))
     with open(args.output, 'w', encoding='utf-8') as f:
         json.dump(payload, f, indent=2)
     print(json.dumps(payload, indent=2), flush=True)

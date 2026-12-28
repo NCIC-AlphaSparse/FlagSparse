@@ -32,6 +32,7 @@ from ._musa_spmv_launch import launch as _musa_launch, fast_path_allowed as _mus
 _MUSA_SCATTER_INDEX_CACHE = TensorPlanCache(maxsize=16)
 _MUSA_COPY_RUNNERS = OrderedDict()
 _MUSA_COPY_RUNNER_LIMIT = 32
+_ASCEND_GATHER_IMPL = None
 
 SUPPORTED_SCATTER_VALUE_DTYPES = GATHER_SCATTER_VALUE_DTYPES
 DEFAULT_GATHER_BLOCK_SIZE = 256
@@ -1624,8 +1625,24 @@ def flagsparse_gather(
     return_time=False,
 ):
     """CuPy-style gather (take): out = a[indices]."""
+    global _ASCEND_GATHER_IMPL
     if mode != "raise":
         raise NotImplementedError("Only mode='raise' is currently supported")
+
+    if _is_ascend_runtime() and not return_time:
+        ascend = _ASCEND_GATHER_IMPL
+        if ascend is None:
+            from . import _ascend_index_copy as ascend
+
+            _ASCEND_GATHER_IMPL = ascend
+        if out is not None and ascend.try_gather_cached(a, indices, out):
+            return out
+        if (torch.is_tensor(a) and torch.is_tensor(indices)
+                and a.ndim == 1 and indices.ndim == 1
+                and a.dtype in GATHER_SCATTER_VALUE_DTYPES and indices.dtype in SUPPORTED_INDEX_DTYPES
+                and (out is None or (torch.is_tensor(out) and out.shape == indices.shape))
+                and ascend.can_run(a, indices, out)):
+            return ascend.gather(a, indices, out=out)
 
     # XPU performance calls already provide validated Torch tensors and a
     # correctly sized output buffer.  Keep this path as close as possible to
@@ -1656,6 +1673,7 @@ def flagsparse_gather(
     # use the fully validated path below.
     if (
         _uses_native_gather(a)
+        and not _is_ascend_runtime()
         and not return_time
         and out is None
         and torch.is_tensor(a)
@@ -1693,19 +1711,32 @@ def flagsparse_gather(
             out_tensor, _ = _to_torch_tensor(out, "out")
             if out_tensor.shape != (int(indices_tensor.numel()),) or out_tensor.dtype != dense_vector.dtype:
                 raise ValueError("out shape/dtype must match gather output")
-        gather_indices = indices_tensor if indices_tensor.dtype == torch.int64 else indices_tensor.to(torch.int64)
         if return_time:
             _ACCEL.synchronize()
         start_time = time.perf_counter() if return_time else None
-        if _COMPLEX_GATHER_BY_COMPONENTS and _is_complex_dtype(dense_vector.dtype):
+        use_ascend_triton = False
+        ascend_result = None
+        if _is_ascend_runtime():
+            from . import _ascend_index_copy
+
+            use_ascend_triton = _ascend_index_copy.can_run(dense_vector, indices_tensor, out_tensor)
+            if not use_ascend_triton:
+                ascend_result = _ascend_index_copy.try_gather_negative(dense_vector, indices_tensor, out_tensor)
+        if use_ascend_triton:
+            gathered = _ascend_index_copy.gather(dense_vector, indices_tensor, out=out_tensor)
+        elif ascend_result is not None:
+            gathered = ascend_result
+        elif _COMPLEX_GATHER_BY_COMPONENTS and _is_complex_dtype(dense_vector.dtype):
+            gather_indices = indices_tensor.to(torch.int64)
             gathered = _gather_complex_by_components(
                 dense_vector, gather_indices, out=out_tensor
             )
         elif out_tensor is not None:
+            gather_indices = indices_tensor.to(torch.int64)
             torch.index_select(dense_vector, 0, gather_indices, out=out_tensor)
             gathered = out_tensor
         else:
-            gathered = torch.gather(dense_vector, 0, gather_indices)
+            gathered = torch.gather(dense_vector, 0, indices_tensor.to(torch.int64))
         if return_time:
             _ACCEL.synchronize()
             return (out if dense_backend == "cupy" else gathered), (time.perf_counter() - start_time) * 1000.0
@@ -1792,8 +1823,26 @@ def flagsparse_scatter(
             raise ValueError("values and indices must have the same number of elements")
         if dense_tensor.device != values_tensor.device or dense_tensor.device != indices_tensor.device:
             raise ValueError("a, values, and indices must be on the same device")
-        fast_indices = indices_tensor if indices_tensor.dtype == torch.int64 else indices_tensor.to(torch.int64)
+        from . import _ascend_index_copy
+
+        if return_time:
+            _ACCEL.synchronize()
         start_time = time.perf_counter() if return_time else None
+        if (indices_tensor.dtype in SUPPORTED_INDEX_DTYPES and values_tensor.dtype == dense_tensor.dtype
+                and values_tensor.dtype in GATHER_SCATTER_VALUE_DTYPES):
+            if _ascend_index_copy.can_run(values_tensor, indices_tensor, dense_tensor):
+                _ascend_index_copy.scatter(values_tensor, indices_tensor, dense_tensor, reset_output)
+                used_triton = True
+            else:
+                used_triton = _ascend_index_copy.try_scatter_negative(
+                    values_tensor, indices_tensor, dense_tensor, reset_output
+                )
+            if used_triton:
+                if return_time:
+                    _ACCEL.synchronize()
+                    return (time.perf_counter() - start_time) * 1000.0
+                return None
+        fast_indices = indices_tensor if indices_tensor.dtype == torch.int64 else indices_tensor.to(torch.int64)
         if reset_output:
             dense_tensor.zero_()
         dense_tensor.index_copy_(0, fast_indices, values_tensor)

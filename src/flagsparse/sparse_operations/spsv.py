@@ -2880,7 +2880,8 @@ def _prepare_spsv_csr_system(
                     "nnz_balance_launch_order32": nnz_meta["launch_order32"],
                 }
             )
-        _attach_spsv_complex_plan_views(cw_plan)
+        if not (_is_ascend_runtime() and data.dtype == torch.complex64):
+            _attach_spsv_complex_plan_views(cw_plan)
         return cw_plan
 
     lower_eff = not lower
@@ -7356,6 +7357,30 @@ def _execute_spsv_csr_plan(
             raise NotImplementedError(
                 "Ascend SpSV fallback currently supports non-transpose solves only"
             )
+        target_dtype = original_output_dtype if original_output_dtype is not None else data.dtype
+        if _is_ascend_runtime():
+            from . import _ascend_triangular
+
+            if _ascend_triangular.can_run(data_in, b_in, n_rows):
+                if return_time:
+                    _ACCEL.synchronize()
+                    start = time.perf_counter()
+                result = _ascend_triangular.run(
+                    data_in, kernel_indices32, kernel_indptr64, b_in, n_rows,
+                    lower=lower_eff, unit_diagonal=unit_diagonal,
+                    diag_eps=_spsv_diag_eps_for_dtype(data_in.dtype),
+                )
+                if result.dtype != target_dtype:
+                    result = result.to(target_dtype)
+                if out is not None:
+                    if out.shape != result.shape or out.dtype != result.dtype:
+                        raise ValueError("out shape/dtype must match result")
+                    out.copy_(result)
+                    result = out
+                if return_time:
+                    _ACCEL.synchronize()
+                    return result, (time.perf_counter() - start) * 1000.0
+                return result
         return _spsv_ascend_row_sweep(
             data_in,
             kernel_indices32,
@@ -7366,9 +7391,7 @@ def _execute_spsv_csr_plan(
             unit_diagonal=unit_diagonal,
             out=out,
             return_time=return_time,
-            target_dtype=(
-                original_output_dtype if original_output_dtype is not None else data.dtype
-            ),
+            target_dtype=target_dtype,
         )
     solve_stream = _resolve_spsv_stream(handle, stream, b.device)
     block_nnz_use, max_segments_use = default_block_nnz, default_max_segments

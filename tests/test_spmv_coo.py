@@ -594,9 +594,16 @@ def _run_one_coo_case(
     err_opt = _allclose_error_ratio(y_opt, y_ref, atol, rtol)
     err_pt = None
     err_cu = None
-    pt_ms = _time_pytorch_coo(data, row, col, x, shape, op, warmup, iters)
-    y_pt = _pytorch_coo_reference(data, row, col, x, shape, dtype, op=op)
-    err_pt = _allclose_error_ratio(y_opt, y_pt, atol, rtol)
+    if fs_common._is_mthreads_runtime():
+        # Correctness was checked against SciPy above. MUSA's torch sparse.mm
+        # path is unavailable, so leave its local performance baseline empty
+        # and let the configured H800 comparison fill it when a case matches.
+        pt_ms = None
+        err_pt = None
+    else:
+        pt_ms = _time_pytorch_coo(data, row, col, x, shape, op, warmup, iters)
+        y_pt = _pytorch_coo_reference(data, row, col, x, shape, dtype, op=op)
+        err_pt = _allclose_error_ratio(y_opt, y_pt, atol, rtol)
     cu_ms = None
     triton_ok_cu = False
     # Vendor baseline per backend: hipSPARSE on DCU/ROCm, cuSPARSE via CuPy on CUDA.
@@ -616,7 +623,9 @@ def _run_one_coo_case(
         except Exception:
             cu_ms = None
             err_cu = None
-    triton_ok_pt = (not math.isnan(err_pt)) and err_pt <= 1.0
+    triton_ok_pt = (
+        err_pt is not None and not math.isnan(err_pt) and err_pt <= 1.0
+    )
     status = (
         "PASS"
         if (

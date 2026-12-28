@@ -433,7 +433,6 @@ class SDDMMPrepared:
         "n_cols",
         "nnz",
         "row_ids",
-        "ascend_cols",
         "block_k",
         "num_warps",
     )
@@ -446,7 +445,6 @@ class SDDMMPrepared:
         self.n_cols = self.shape[1]
         self.nnz = int(indices.numel())
         self.row_ids = row_ids
-        self.ascend_cols = indices.to(torch.int64).contiguous() if _is_ascend_runtime() else None
         self.block_k = int(block_k)
         self.num_warps = int(num_warps)
 
@@ -534,6 +532,83 @@ def _iluvatar_sddmm_csr_pattern_is_valid(indices, indptr, n_rows, n_cols, nnz):
     return not bool(torch.any(flags != 0).item())
 
 
+@triton.jit
+def _ascend_sddmm_pack_kernel(source, target, size, offset,
+                             SHAPE: tl.constexpr, STRIDES: tl.constexpr,
+                             COMPONENTS: tl.constexpr, NEGATE: tl.constexpr,
+                             BLOCK: tl.constexpr):
+    lane = offset + (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    remaining = lane
+    address = tl.full((BLOCK,), 0, tl.int64)
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        address += remaining % SHAPE[axis] * STRIDES[axis]
+        remaining //= SHAPE[axis]
+    for component in tl.static_range(COMPONENTS):
+        value = tl.load(source + COMPONENTS * address + component, lane < size, 0)
+        if NEGATE:
+            value = -value
+        tl.store(target + COMPONENTS * lane + component, value, lane < size)
+
+
+def _ascend_sddmm_pack(tensor, dtype=None):
+    result = torch.empty(tensor.numel(), dtype=dtype or tensor.dtype, device=tensor.device)
+    physical, negate = _ascend_physical_without_neg(tensor)
+    if tensor.is_complex():
+        source = torch.view_as_real(physical.conj() if physical.is_conj() else physical)
+        target = torch.view_as_real(result)
+    else:
+        source, target = physical, result
+    block = 256
+    chunk = block * 65535
+    for start in range(0, tensor.numel(), chunk):
+        _ascend_sddmm_pack_kernel[(triton.cdiv(min(chunk, tensor.numel() - start), block),)](
+            source, target, tensor.numel(), start, SHAPE=tensor.shape, STRIDES=tensor.stride(),
+            COMPONENTS=2 if tensor.is_complex() else 1, NEGATE=negate, BLOCK=block,
+        )
+    return result.conj() if tensor.is_conj() else result
+
+
+@triton.jit
+def _ascend_sddmm_validate_kernel(indices, indptr, flags, nnz, n_rows, n_cols, offset,
+                                  BLOCK: tl.constexpr, WIDE: tl.constexpr):
+    program = tl.program_id(0)
+    local = program * BLOCK + tl.arange(0, BLOCK)
+    lane = offset + (local.to(tl.int64) if WIDE else local)
+    ptr = tl.load(indptr + lane, lane <= n_rows, 0)
+    ptr_next = tl.load(indptr + lane + 1, lane < n_rows, 0)
+    column = tl.load(indices + lane, lane < nnz, 0)
+    first = tl.max(((lane == 0) & (ptr != 0)).to(tl.int32), 0)
+    last = tl.max(((lane == n_rows) & (ptr != nnz)).to(tl.int32), 0)
+    order = tl.max(((lane < n_rows) & (ptr > ptr_next)).to(tl.int32), 0)
+    bounds = tl.max(((lane < nnz) & ((column < 0) | (column >= n_cols))).to(tl.int32), 0)
+    tl.store(flags + program, first | (last << 1) | (order << 2) | (bounds << 3))
+
+
+def _validate_ascend_sddmm_pattern(indices, indptr, n_rows, n_cols):
+    nnz = indices.numel()
+    size = max(nnz, n_rows + 1)
+    block = 512
+    chunk = block * 65535
+    errors = 0
+    for start in range(0, size, chunk):
+        programs = triton.cdiv(min(chunk, size - start), block)
+        flags = torch.empty(programs, dtype=torch.int32, device=indices.device)
+        _ascend_sddmm_validate_kernel[(programs,)](
+            indices, indptr, flags, nnz, n_rows, n_cols, start,
+            BLOCK=block, WIDE=size > 2**31 - block,
+        )
+        for flag in flags.tolist():
+            errors |= flag
+    if errors & 1:
+        raise ValueError("indptr[0] must be 0")
+    if errors & 2:
+        raise ValueError(f"indptr[-1] must equal nnz={nnz}")
+    if errors & 4:
+        raise ValueError("indptr must be nondecreasing")
+    if errors & 8:
+        raise IndexError("indices out of range for shape[1]")
+
+
 def _prepare_sddmm_csr_pattern(indices, indptr, shape, validate=True):
     if len(shape) != 2:
         raise ValueError("shape must be a 2-tuple")
@@ -548,10 +623,21 @@ def _prepare_sddmm_csr_pattern(indices, indptr, shape, validate=True):
         )
     if not _is_accel_tensor(indices) or not _is_accel_tensor(indptr):
         raise ValueError("indices and indptr must be CUDA tensors")
-    if indices.dtype != torch.int32:
+    if indices.dtype != torch.int32 and not (_is_ascend_runtime() and indices.dtype == torch.int64):
         raise TypeError("indices dtype must be torch.int32")
     if indptr.dtype not in (torch.int32, torch.int64):
         raise TypeError("indptr dtype must be torch.int32 or torch.int64")
+
+    if _is_ascend_runtime() and indices.device.type == "npu":
+        if indices.device != indptr.device:
+            raise ValueError("indices and indptr must be on the same device")
+        if not indices.is_contiguous() or indices.is_neg():
+            indices = _ascend_sddmm_pack(indices)
+        if indptr.dtype != torch.int64 or not indptr.is_contiguous() or indptr.is_neg():
+            indptr = _ascend_sddmm_pack(indptr, torch.int64)
+        if validate:
+            _validate_ascend_sddmm_pattern(indices, indptr, n_rows, n_cols)
+        return indices, indptr, (n_rows, n_cols)
 
     indptr64 = indptr.to(torch.int64).contiguous()
     indices = indices.contiguous()
@@ -635,6 +721,39 @@ def _build_row_ids(indptr, nnz):
     return row_ids
 
 
+@triton.jit
+def _ascend_sddmm_row_ids_kernel(indptr, row_ids, nnz, n_rows, offset, steps, stride,
+                               BLOCK: tl.constexpr, INDEX: tl.constexpr, NEGATE: tl.constexpr):
+    entry = offset + (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(INDEX)
+    low = tl.full((BLOCK,), 0, INDEX)
+    high = tl.full((BLOCK,), n_rows, INDEX)
+    for step in range(steps):
+        middle = low + ((high - low) >> 1)
+        pointer = tl.load(indptr + middle * stride).to(INDEX)
+        if NEGATE:
+            pointer = -pointer
+        at_or_before = pointer <= entry
+        low = tl.where(at_or_before, middle, low)
+        high = tl.where(at_or_before, high, middle)
+    tl.store(row_ids + entry, low, entry < nnz)
+
+
+def _ascend_sddmm_row_ids(indptr, nnz, n_rows, *, dtype=None):
+    block = 1024
+    stride = indptr.stride(0)
+    wide = nnz > 2**31 - block or n_rows * max(1, stride) >= 2**31
+    result = torch.empty(nnz, dtype=dtype or (torch.int64 if wide else torch.int32), device=indptr.device)
+    indptr, negate = _ascend_physical_without_neg(indptr)
+    chunk = block * 65535
+    for start in range(0, nnz, chunk):
+        grid = (triton.cdiv(min(chunk, nnz - start), block),)
+        _ascend_sddmm_row_ids_kernel[grid](
+            indptr, result, nnz, n_rows, start, max(1, n_rows.bit_length()), stride,
+            BLOCK=block, INDEX=tl.int64 if wide else tl.int32, NEGATE=negate,
+        )
+    return result
+
+
 def prepare_sddmm_csr(indices, indptr, shape, k_hint=64, validate=True):
     """Build reusable SDDMM pattern metadata.
 
@@ -645,11 +764,13 @@ def prepare_sddmm_csr(indices, indptr, shape, k_hint=64, validate=True):
     indices, indptr, shape = _prepare_sddmm_csr_pattern(
         indices, indptr, shape, validate=validate
     )
-    row_ids = (
-        _ascend_csr_row_ids(indptr, int(shape[0]))
-        if _is_ascend_runtime()
-        else _build_row_ids(indptr, int(indices.numel()))
-    )
+    if _is_ascend_runtime():
+        if indptr.device.type == "npu":
+            row_ids = _ascend_sddmm_row_ids(indptr, int(indices.numel()), int(shape[0]))
+        else:
+            row_ids = _ascend_csr_row_ids(indptr, int(shape[0]))
+    else:
+        row_ids = _build_row_ids(indptr, int(indices.numel()))
     mean_row_len = int(indices.numel()) / shape[0] if shape[0] > 0 else None
     _, block_k, num_warps = _resolve_sddmm_launch_config(
         int(k_hint), mean_row_len=mean_row_len
@@ -684,6 +805,13 @@ def _sddmm_csr_real_kernel(
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
     ACC_DTYPE: tl.constexpr,
+    WIDE: tl.constexpr = False,
+    NEG_X: tl.constexpr = False,
+    NEG_Y: tl.constexpr = False,
+    NEG_DATA: tl.constexpr = False,
+    NEG_OUT: tl.constexpr = False,
+    STRIDE_DATA: tl.constexpr = 1,
+    STRIDE_OUT: tl.constexpr = 1,
 ):
     pid = tl.program_id(0)
     offs_p = pid * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -691,23 +819,36 @@ def _sddmm_csr_real_kernel(
 
     rows = tl.load(row_ids_ptr + offs_p, mask=mask_p, other=0)
     cols = tl.load(indices_ptr + offs_p, mask=mask_p, other=0)
+    if WIDE:
+        rows, cols = rows.to(tl.int64), cols.to(tl.int64)
     acc = tl.zeros([BLOCK_P], dtype=ACC_DTYPE)
 
     for k0 in tl.range(0, k_dim, BLOCK_K):
         offs_k = k0 + tl.arange(0, BLOCK_K)
+        if WIDE:
+            offs_k = offs_k.to(tl.int64)
         mask_k = offs_k < k_dim
         x_ptrs = x_ptr + rows[:, None] * stride_xm + offs_k[None, :] * stride_xk
         y_ptrs = y_ptr + cols[:, None] * stride_ym + offs_k[None, :] * stride_yk
         xy_mask = mask_p[:, None] & mask_k[None, :]
         x_vals = tl.load(x_ptrs, mask=xy_mask, other=0.0)
         y_vals = tl.load(y_ptrs, mask=xy_mask, other=0.0)
+        if NEG_X:
+            x_vals = -x_vals
+        if NEG_Y:
+            y_vals = -y_vals
         acc += tl.sum(x_vals.to(ACC_DTYPE) * y_vals.to(ACC_DTYPE), axis=1)
 
     out_vals = acc * alpha
+    position = offs_p.to(tl.int64) if WIDE else offs_p
     if HAS_IN:
-        in_vals = tl.load(in_ptr + offs_p, mask=mask_p, other=0.0).to(ACC_DTYPE)
+        in_vals = tl.load(in_ptr + position * STRIDE_DATA, mask=mask_p, other=0.0).to(ACC_DTYPE)
+        if NEG_DATA:
+            in_vals = -in_vals
         out_vals += in_vals * beta
-    tl.store(out_ptr + offs_p, out_vals, mask=mask_p)
+    if NEG_OUT:
+        out_vals = -out_vals
+    tl.store(out_ptr + position * STRIDE_OUT, out_vals, mask=mask_p)
 
 
 @triton.jit
@@ -982,6 +1123,235 @@ def _resolve_sddmm_diagnostic_out_dtype(variant, value_dtype):
     return value_dtype
 
 
+@triton.jit
+def _ascend_sddmm_tile(indices, row_ids, lhs, rhs, values, output, nnz,
+                       lhs_row_stride, lhs_k_stride, rhs_row_stride, rhs_k_stride,
+                       alpha, beta, WIDTH: tl.constexpr, COMPLEX: tl.constexpr,
+                       HAS_IN: tl.constexpr, NEG_X: tl.constexpr, NEG_Y: tl.constexpr,
+                       NEG_DATA: tl.constexpr, NEG_OUT: tl.constexpr,
+                       CONJ_X: tl.constexpr, CONJ_Y: tl.constexpr, CONJ_DATA: tl.constexpr,
+                       CONJ_OUT: tl.constexpr, STRIDE_DATA: tl.constexpr, STRIDE_OUT: tl.constexpr,
+                       BLOCK_P: tl.constexpr, BLOCK_K: tl.constexpr):
+    entries = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
+    valid = entries < nnz
+    rows = tl.load(row_ids + entries, valid, 0)
+    cols = tl.load(indices + entries, valid, 0)
+    inner = tl.arange(0, BLOCK_K)
+    mask = valid[:, None] & (inner[None, :] < WIDTH)
+    lhs_offsets = rows[:, None] * lhs_row_stride + inner[None, :] * lhs_k_stride
+    rhs_offsets = cols[:, None] * rhs_row_stride + inner[None, :] * rhs_k_stride
+    if COMPLEX:
+        pair = tl.arange(0, 2)
+        lhs_re, lhs_im = tl.split(tl.load(lhs + 2 * lhs_offsets[:, :, None] + pair, mask[:, :, None], 0))
+        rhs_re, rhs_im = tl.split(tl.load(rhs + 2 * rhs_offsets[:, :, None] + pair, mask[:, :, None], 0))
+        if NEG_X:
+            lhs_re, lhs_im = -lhs_re, -lhs_im
+        if NEG_Y:
+            rhs_re, rhs_im = -rhs_re, -rhs_im
+        if CONJ_X:
+            lhs_im = -lhs_im
+        if CONJ_Y:
+            rhs_im = -rhs_im
+        result_re = alpha * tl.sum(lhs_re * rhs_re - lhs_im * rhs_im, 1)
+        result_im = alpha * tl.sum(lhs_re * rhs_im + lhs_im * rhs_re, 1)
+        if HAS_IN:
+            input_re, input_im = tl.split(tl.load(
+                values + 2 * entries[:, None] * STRIDE_DATA + pair, valid[:, None], 0
+            ))
+            if NEG_DATA:
+                input_re, input_im = -input_re, -input_im
+            if CONJ_DATA:
+                input_im = -input_im
+            result_re += beta * input_re
+            result_im += beta * input_im
+        if NEG_OUT:
+            result_re, result_im = -result_re, -result_im
+        if CONJ_OUT:
+            result_im = -result_im
+        tl.store(output + 2 * entries[:, None] * STRIDE_OUT + pair,
+                 tl.join(result_re, result_im), valid[:, None])
+    else:
+        left = tl.load(lhs + lhs_offsets, mask, 0).to(tl.float32)
+        right = tl.load(rhs + rhs_offsets, mask, 0).to(tl.float32)
+        if NEG_X:
+            left = -left
+        if NEG_Y:
+            right = -right
+        result = alpha * tl.sum(left * right, 1)
+        if HAS_IN:
+            input_values = tl.load(values + entries * STRIDE_DATA, valid, 0).to(tl.float32)
+            if NEG_DATA:
+                input_values = -input_values
+            result += beta * input_values
+        if NEG_OUT:
+            result = -result
+        tl.store(output + entries * STRIDE_OUT, result, valid)
+
+
+@triton.jit
+def _ascend_sddmm_complex(indices, row_ids, lhs, rhs, values, output, width,
+                           lhs_row_stride, lhs_k_stride, rhs_row_stride, rhs_k_stride,
+                           alpha, beta, HAS_IN: tl.constexpr, BLOCK_K: tl.constexpr,
+                           WIDE: tl.constexpr, NEG_X: tl.constexpr, NEG_Y: tl.constexpr,
+                           NEG_DATA: tl.constexpr, NEG_OUT: tl.constexpr,
+                           CONJ_X: tl.constexpr, CONJ_Y: tl.constexpr, CONJ_DATA: tl.constexpr,
+                           CONJ_OUT: tl.constexpr, STRIDE_DATA: tl.constexpr, STRIDE_OUT: tl.constexpr):
+    entry = tl.program_id(0)
+    row = tl.load(row_ids + entry)
+    column = tl.load(indices + entry)
+    if WIDE:
+        row, column = row.to(tl.int64), column.to(tl.int64)
+    acc_re = tl.full((BLOCK_K,), 0, tl.float32)
+    acc_im = tl.full((BLOCK_K,), 0, tl.float32)
+    for start in range(0, width, BLOCK_K):
+        inner = start + tl.arange(0, BLOCK_K)
+        if WIDE:
+            inner = inner.to(tl.int64)
+        lhs_ptr = lhs + 2 * (row * lhs_row_stride + inner * lhs_k_stride)
+        rhs_ptr = rhs + 2 * (column * rhs_row_stride + inner * rhs_k_stride)
+        lhs_re = tl.load(lhs_ptr, inner < width, 0)
+        lhs_im = tl.load(lhs_ptr + 1, inner < width, 0)
+        rhs_re = tl.load(rhs_ptr, inner < width, 0)
+        rhs_im = tl.load(rhs_ptr + 1, inner < width, 0)
+        if NEG_X:
+            lhs_re, lhs_im = -lhs_re, -lhs_im
+        if NEG_Y:
+            rhs_re, rhs_im = -rhs_re, -rhs_im
+        if CONJ_X:
+            lhs_im = -lhs_im
+        if CONJ_Y:
+            rhs_im = -rhs_im
+        acc_re += lhs_re * rhs_re - lhs_im * rhs_im
+        acc_im += lhs_re * rhs_im + lhs_im * rhs_re
+    out_re = alpha * tl.sum(acc_re, 0)
+    out_im = alpha * tl.sum(acc_im, 0)
+    position = entry.to(tl.int64) if WIDE else entry
+    if HAS_IN:
+        value_re = tl.load(values + 2 * position * STRIDE_DATA)
+        value_im = tl.load(values + 2 * position * STRIDE_DATA + 1)
+        if NEG_DATA:
+            value_re, value_im = -value_re, -value_im
+        if CONJ_DATA:
+            value_im = -value_im
+        out_re += beta * value_re
+        out_im += beta * value_im
+    if NEG_OUT:
+        out_re, out_im = -out_re, -out_im
+    if CONJ_OUT:
+        out_im = -out_im
+    tl.store(output + 2 * position * STRIDE_OUT, out_re)
+    tl.store(output + 2 * position * STRIDE_OUT + 1, out_im)
+
+
+def _ascend_sddmm_triton_supported(x, y):
+    return torch.is_tensor(x) and torch.is_tensor(y) and x.device.type == "npu" and x.dtype in (
+        torch.float16, torch.float32, torch.complex64
+    )
+
+
+def _ascend_physical_without_neg(tensor):
+    if tensor is None or not tensor.is_neg():
+        return tensor, False
+    alias = tensor.as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+    torch._C._set_neg(alias, False)
+    return alias, True
+
+
+def _ascend_sddmm_wide(*tensors):
+    limit = 2**30 if tensors[0].is_complex() else 2**31
+    return any(sum(max(0, size - 1) * stride for size, stride in zip(t.shape, t.stride())) >= limit
+               for t in tensors if t is not None)
+
+
+def _run_ascend_sddmm(prepared, x, y, data, alpha, beta, out):
+    from ._ascend_index_copy import _copy_vector, _shares_storage
+
+    complex_values = x.is_complex()
+    block_p, block_k, num_warps = 1 if complex_values else 8, 32, 4
+    width = x.shape[1]
+    if beta == 0:
+        data = None
+    elif data is not None and data.ndim != 1:
+        try:
+            data = data.view(-1)
+        except RuntimeError:
+            data = _ascend_sddmm_pack(data)
+    if out.numel() > 1 and out.stride(0) == 0:
+        raise RuntimeError("SDDMM output has overlapping elements")
+    physical_out, negate_out = _ascend_physical_without_neg(out)
+    conj_x, conj_y, conj_out = x.is_conj(), y.is_conj(), out.is_conj()
+    conj_data = data is not None and data.is_conj()
+    x, negate_x = _ascend_physical_without_neg(x.conj() if conj_x else x)
+    y, negate_y = _ascend_physical_without_neg(y.conj() if conj_y else y)
+    data, negate_data = _ascend_physical_without_neg(data.conj() if conj_data else data)
+    if conj_out:
+        physical_out = physical_out.conj()
+    target = physical_out
+    data_in_place = (data is not None and data.data_ptr() == target.data_ptr()
+                     and data.stride() == target.stride() and data.dtype == target.dtype)
+    if (any(_shares_storage(target, source) for source in (x, y, prepared.indices, prepared.row_ids))
+            or (data is not None and not data_in_place and _shares_storage(target, data))):
+        target = torch.empty_like(out, memory_format=torch.contiguous_format)
+    wide = _ascend_sddmm_wide(x, y, data, target) or prepared.row_ids.dtype == torch.int64
+    tiled = not wide and 0 < width <= 64
+    if tiled:
+        block_k = triton.next_power_of_2(width)
+        block_p = min(128, (512 if complex_values else 1024) // block_k)
+        if (
+            x.dtype in (torch.float16, torch.float32) and width == 32 and prepared.nnz >= 65536
+            and x.stride(0) == y.stride(0) == width and target.stride(0) == 1
+            and data is None and not (negate_x or negate_y or negate_out)
+        ):
+            block_p = 256
+    view = torch.view_as_real if complex_values else lambda tensor: tensor
+    lhs, rhs = view(x), view(y)
+    output_options = dict(NEG_OUT=negate_out, STRIDE_DATA=data.stride(0) if data is not None else 1,
+                          STRIDE_OUT=target.stride(0))
+    conjugate_options = dict(CONJ_X=conj_x, CONJ_Y=conj_y, CONJ_DATA=conj_data, CONJ_OUT=conj_out)
+    chunk = block_p * 65535
+    for start in range(0, prepared.nnz, chunk):
+        stop = min(start + chunk, prepared.nnz)
+        output = target[start:stop]
+        input_values = data[start:stop] if data is not None else output
+        if tiled:
+            _ascend_sddmm_tile[(triton.cdiv(stop - start, block_p),)](
+                prepared.indices[start:stop], prepared.row_ids[start:stop],
+                lhs, rhs, view(input_values), view(output), stop - start,
+                *x.stride(), *y.stride(), float(alpha), float(beta), WIDTH=width,
+                COMPLEX=complex_values, HAS_IN=data is not None and beta != 0,
+                NEG_X=negate_x, NEG_Y=negate_y, NEG_DATA=negate_data,
+                **output_options, **conjugate_options,
+                BLOCK_P=block_p, BLOCK_K=block_k, num_warps=num_warps, multibuffer=False,
+            )
+        elif complex_values:
+            _ascend_sddmm_complex[(stop - start,)](
+                prepared.indices[start:stop], prepared.row_ids[start:stop],
+                lhs, rhs, view(input_values), view(output), width, *x.stride(), *y.stride(),
+                float(alpha), float(beta), HAS_IN=data is not None and beta != 0,
+                BLOCK_K=block_k, WIDE=wide, NEG_X=negate_x, NEG_Y=negate_y,
+                NEG_DATA=negate_data, **output_options, **conjugate_options, num_warps=num_warps,
+            )
+        else:
+            _sddmm_csr_real_kernel[(triton.cdiv(stop - start, block_p),)](
+                prepared.indices[start:stop], prepared.row_ids[start:stop], x, y,
+                input_values,
+                output, stop - start, width, *x.stride(), *y.stride(),
+                float(alpha), float(beta), HAS_IN=data is not None and beta != 0,
+                BLOCK_P=block_p, BLOCK_K=block_k, ACC_DTYPE=tl.float32, WIDE=wide,
+                NEG_X=negate_x, NEG_Y=negate_y, NEG_DATA=negate_data, **output_options,
+                num_warps=num_warps,
+            )
+    if target is not physical_out:
+        _copy_vector(target, physical_out)
+    torch.autograd.graph.increment_version(out)
+    return out, {
+        "block_p": block_p, "block_k": block_k, "num_warps": num_warps,
+        "fallback_used": False, "variant": "baseline", "backend": "triton",
+        "implementation": "ascend_compact_sampled_dot", "acc_dtype": "float32",
+        "out_dtype": str(out.dtype).replace("torch.", ""),
+    }
+
+
 def _run_sddmm_prepared(
     prepared,
     x,
@@ -1026,13 +1396,16 @@ def _run_sddmm_prepared(
                      "implementation": "cuda_row_reuse", "rows_per_program": rows,
                      "acc_dtype": "float32", "out_dtype": str(out.dtype).replace("torch.", "")}
 
+    if (_is_ascend_runtime() and variant == "baseline" and _ascend_sddmm_triton_supported(x, y)):
+        return _run_ascend_sddmm(prepared, x, y, data, alpha, beta, out)
+
     # XPU's Triton lowering rejects the reduction accumulator in the generic
     # kernel (the accumulator and reduction result receive incompatible
     # encodings).  Advanced indexing and reduction are supported by the XPU
     # runtime, so compute the same sampled dot product directly on-device.
     if _is_ascend_runtime() or _is_xpu_runtime():
         row_ids = prepared.row_ids.to(torch.int64)
-        cols = prepared.ascend_cols if _is_ascend_runtime() else prepared.indices.to(torch.int64)
+        cols = prepared.indices.to(torch.int64)
         acc_dtype = torch.float32 if x.dtype == torch.float16 else x.dtype
         vals = torch.empty((nnz,), device=x.device, dtype=acc_dtype)
         for begin in range(0, nnz, _ASCEND_SDDMM_CHUNK_NNZ):
@@ -1241,11 +1614,13 @@ def flagsparse_sddmm_csr(
     ('row' / 'col') checks how x and y are stored; any strides are read in place.
     """
     x, y = _apply_sddmm_dense_ops(x, y, op_a, op_b, dense_layout)
+    if torch.is_tensor(x) and x.dtype not in SUPPORTED_SDDMM_VALUE_DTYPES:
+        raise TypeError(
+            "x dtype must be torch.float16, torch.float32, torch.float64, or torch.complex64"
+        )
+    ascend_triton = _is_ascend_runtime() and _ascend_sddmm_triton_supported(x, y)
     out_dtype = _resolve_sddmm_out_dtype(x, out, out_dtype)
-    # Ascend 910B currently fails lowering the generic Triton SDDMM kernel.  Compute the
-    # sampled dense products with torch_npu indexing instead; CUDA/ROCm/MetaX/MUSA fall
-    # through to the Triton path unchanged.
-    if _is_ascend_runtime() and prepared is None:
+    if (_is_ascend_runtime() and prepared is None and not _ascend_sddmm_triton_supported(x, y)):
         if any(v is None for v in (indices, indptr, x, y, shape)):
             raise ValueError("indices, indptr, x, y, and shape are required on Ascend")
         n_rows, n_cols = int(shape[0]), int(shape[1])
@@ -1332,7 +1707,7 @@ def flagsparse_sddmm_csr(
     if data is None and float(beta) != 0.0:
         raise ValueError("data is required when beta is non-zero")
     k_dim = _validate_sddmm_dense_inputs(data, prepared, x, y)
-    if k_dim == 0:
+    if k_dim == 0 and not ascend_triton:
         out = _prepare_validated_sddmm_out(prepared, x, out, out_dtype=out_dtype)
         if beta == 0.0 or data is None:
             out.zero_()
@@ -1362,7 +1737,7 @@ def flagsparse_sddmm_csr(
         prepared,
         x,
         y,
-        data.contiguous() if data is not None else None,
+        data.contiguous() if data is not None and not ascend_triton else data,
         alpha,
         beta,
         out,

@@ -122,31 +122,28 @@ STATUS_TO_FLAGGEMS = {
 # default sweeps also cover int64 and trans/conj (spmm_csr: 720 rows, 120 of
 # them delivery), which on MetaX C550 ran past a 900 s --timeout. Injected only
 # under --delivery-only, BEFORE --benchmark-args/--op-benchmark-args, so an
-# explicit user flag still wins (argparse keeps the last value). Parents absent
-# here (sddmm_csr) already sweep only delivery axes.
+# explicit user flag still wins (argparse keeps the last value).
 #
-# The dtype list is spelled out too, in both directions. gather/scatter deliver
-# every dtype the script knows. spmv_csr/spmv_coo/spmm_csr/spmm_coo deliver only
-# float32 and float64 (the complex variants left the delivery list on 2026-09-21),
-# while the scripts sweep complex by default; benchmarking it would only produce
-# rows no delivery variant reads. When a dtype is added to the delivery list, add
-# it here as well: a script whose default omits it reports NotFound for the
-# variant ("the benchmark recorded no <dtype> rows"), which reads like a pass.
+# The dtype list covers the classic, untagged delivery rows. Mixed, complex
+# matrix and other added variants use the scripts' tagged q4 benchmarks.
+# Double-precision variants removed from delivery remain available in normal sweeps.
 DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
     "gather": (
         "--index-dtypes",
         "int32",
         "--value-dtypes",
-        "float16,float32,float64,complex64,complex128",
+        "float16,float32,complex64",
     ),
-    "scatter": ("--index-dtypes", "int32"),
+    "scatter": (
+        "--index-dtypes", "int32", "--value-dtypes", "float16,float32,complex64,int8"
+    ),
     "spmv_csr": (
         "--index-dtype",
         "int32",
         "--ops",
         "non",
         "--dtypes",
-        "float32,float64",
+        "float32",
     ),
     "spmv_coo": (
         "--index-dtypes",
@@ -154,7 +151,7 @@ DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
         "--ops",
         "non",
         "--dtypes",
-        "float32,float64",
+        "float32",
     ),
     "spmm_csr": (
         "--index-dtypes",
@@ -162,9 +159,10 @@ DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
         "--ops",
         "non",
         "--dtypes",
-        "float32,float64",
+        "float32",
     ),
-    "spmm_coo": ("--index-dtypes", "int32", "--dtypes", "float32,float64"),
+    "spmm_coo": ("--index-dtypes", "int32", "--dtypes", "float32"),
+    "sddmm_csr": ("--dtype", "float32"),
     # SpGEMM's FP32 child also appends the registered complex64 variant.
     "spgemm_csr": ("--dtypes", "float32"),
 }
@@ -722,9 +720,9 @@ ASCEND_BASELINE_OPS: tuple[str, ...] = (
 
 ASCEND_BASELINE_DTYPES: dict[str, str] = {
     op: (
-        "float16,float32,float64,complex64,complex128"
+        "float16,float32,complex64"
         if op in ("gather", "scatter")
-        else "float16,float32,float64"
+        else "float16,float32"
     )
     for op in ASCEND_BASELINE_OPS
 }
@@ -745,10 +743,10 @@ ASCEND_PERFORMANCE_DTYPES: dict[str, str] = {
     # scatter_i8_int is a delivery variant.  benchmark_ascend.py handles the
     # int8 value path directly; keep it in the Ascend-only dtype sweep so the
     # untagged row can be projected onto that delivery variant.
-    "scatter": "float16,float32,float64,complex64,complex128,int8",
-    "spmv_coo": "float32,float64",
-    "spmm_csr": "float32,float64",
-    "spmm_coo": "float32,float64",
+    "scatter": "float16,float32,complex64,int8",
+    "spmv_coo": "float32",
+    "spmm_csr": "float32",
+    "spmm_coo": "float32",
     "spmv_csc": "float32",
     "spmm_csc": "float32",
 }
@@ -1235,13 +1233,17 @@ def _flag_gems_env_info(env_info: dict[str, object]) -> dict[str, object]:
     }
 
 
-def load_operator_catalog(path: Path) -> list[dict[str, object]]:
+def load_operator_catalog(
+    path: Path, *, include_manual: bool = False
+) -> list[dict[str, object]]:
     text = path.read_text(encoding="utf-8")
     if yaml is None:
-        return _parse_operator_catalog_fallback(text)
+        return _parse_operator_catalog_fallback(text, include_manual=include_manual)
     data = yaml.safe_load(text) or {}
     ops = data.get("ops")
     if isinstance(ops, list):
+        if include_manual and isinstance(data.get("manual_ops"), list):
+            ops = [*ops, *data["manual_ops"]]
         return [op for op in ops if isinstance(op, dict) and op.get("id")]
 
     # The C API owns the delivery manifest (capi/conf/operators.yaml). Its schema
@@ -1263,11 +1265,27 @@ def load_operator_catalog(path: Path) -> list[dict[str, object]]:
     raise ValueError(f"{path} must contain a top-level 'ops' or 'operators' list")
 
 
-def _parse_operator_catalog_fallback(text: str) -> list[dict[str, object]]:
+def _parse_operator_catalog_fallback(
+    text: str, *, include_manual: bool = False
+) -> list[dict[str, object]]:
     catalog: list[dict[str, object]] = []
     current: dict[str, object] | None = None
     in_stages = False
+    sections = {"ops", "operators"}
+    if include_manual:
+        sections.add("manual_ops")
+    active = False
     for line in text.splitlines():
+        section = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*):", line)
+        if section:
+            if current is not None:
+                catalog.append(current)
+                current = None
+            active = section.group(1) in sections
+            in_stages = False
+            continue
+        if not active:
+            continue
         match = re.match(r"^  - id:\s*([A-Za-z0-9_]+)\s*$", line)
         if match:
             if current is not None:
@@ -1386,7 +1404,7 @@ def read_operator_metadata(
     if not yaml_path.is_absolute():
         yaml_path = project_root / yaml_path
     metadata: dict[str, dict[str, object]] = {}
-    for item in load_operator_catalog(yaml_path):
+    for item in load_operator_catalog(yaml_path, include_manual=True):
         op_id = str(item["id"]).strip()
         labels = item.get("labels")
         metadata[op_id] = {
@@ -2173,7 +2191,10 @@ def _resolve_path(project_root: Path, value: str | None) -> Path | None:
 PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_bell"})
 # On Ascend, real matrices differ by orders of magnitude, and one slow input
 # must not erase the rows that finished.
-ASCEND_PER_MATRIX_PERFORMANCE_OPS = frozenset({"spmm_coo", "spmm_csr", "sddmm_csr"})
+ASCEND_PER_MATRIX_PERFORMANCE_OPS = frozenset({
+    "scatter", "spmv_csr", "spmv_coo", "spmv_csc", "spmv_sell", "spmm_coo",
+    "spmm_csr", "spmm_csc", "sddmm_csr", "geam_csr",
+})
 
 
 def parse_op_benchmark_args(values: list[str]) -> dict[str, list[str]]:
@@ -2351,6 +2372,8 @@ def _run_spgemm_split_dtypes(
         with csv_path.open("r", encoding="utf-8", newline="") as handle:
             dtype_rows = list(csv.DictReader(handle))
         raw_row_count += len(dtype_rows)
+        for row in dtype_rows:
+            row.setdefault("variant", "")
         filtered_rows, metadata = filter_interrupted_performance_rows(
             dtype_rows,
             output=stdout + ("\n" if stdout and stderr else "") + stderr,
@@ -3383,7 +3406,7 @@ def run_performance(
     result_path = op_dir / "performance_result.json"
     if result_path.exists():
         result_path.unlink()
-    checkpointed = backend == "ascend" and op == "spmm_coo"
+    checkpointed = Path(template[0]).name == "benchmark_ascend.py"
     cmd, csv_path = render_performance_command(
         template,
         project_root=project_root,
@@ -3444,11 +3467,13 @@ def run_performance(
         try:
             with csv_path.open("r", encoding="utf-8", newline="") as handle:
                 raw_rows = list(csv.DictReader(handle))
+            for row in raw_rows:
+                row.setdefault("variant", "")
             raw_rows, scaled_info = _apply_scaled_baseline(op, csv_path, raw_rows)
             if scaled_info is not None:
                 result["scaled_baseline"] = scaled_info
             if checkpointed and timed_out:
-                # The Ascend COO benchmark writes only completed rows to its checkpoint.
+                # The Ascend benchmark writes only completed rows to its checkpoint.
                 rows, filter_metadata = raw_rows, {}
             else:
                 rows, filter_metadata = filter_interrupted_performance_rows(
@@ -3468,6 +3493,7 @@ def run_performance(
             if status_from_csv and status == "PASS":
                 if Path(template[0]).name == "benchmark_ascend.py":
                     status = _measured_benchmark_status(rows)
+                    result["status_from_rows"] = True
                 else:
                     status = _capability_probe_status(rows)
             json_status = (
@@ -3521,7 +3547,7 @@ def _run_bell_per_matrix(
     matrix_paths = sorted(benchmark_input.glob("*.mtx"))
     if not matrix_paths:
         return _not_configured(op, "performance", "no .mtx files found")
-    checkpointed = op == "spmm_coo" and Path(template[0]).name == "benchmark_ascend.py"
+    checkpointed = Path(template[0]).name == "benchmark_ascend.py"
 
     all_rows: list[dict[str, str]] = []
     fieldnames: list[str] = []
@@ -3565,7 +3591,8 @@ def _run_bell_per_matrix(
                 continue
         elif returncode != 0:
             failed_matrices.append(matrix_path.name)
-            continue
+            if not checkpointed or not csv_path.exists():
+                continue
         if not csv_path.exists():
             failed_matrices.append(matrix_path.name)
             continue
@@ -3627,6 +3654,8 @@ def _run_bell_per_matrix(
         "data_path": str(csv_path) if csv_path.exists() else None,
         "timed_out_matrices": timed_out_matrices,
         "failed_matrices": failed_matrices,
+        "input_matrix_count": len(matrix_paths),
+        "status_from_rows": checkpointed and not failed_matrices and not timed_out_matrices,
         "matrix_count": len(matrix_paths),
         "completed_matrix_count": len(matrix_paths)
         - len(timed_out_matrices)
@@ -3637,6 +3666,8 @@ def _run_bell_per_matrix(
             f"Incomplete sweep: {len(timed_out_matrices)}/{len(matrix_paths)} "
             f"matrices timed out ({', '.join(timed_out_matrices)})"
         )
+    elif failed_matrices:
+        result["reason"] = f"Matrix subprocess failed: {', '.join(failed_matrices)}"
     if csv_path.exists():
         # Isolated subprocesses and atomic checkpoints make the retained rows
         # independent of the aggregate stdout's last matrix name.
@@ -4130,8 +4161,8 @@ def _parent_failure_explained_by_other_rows(
     The parent's FAIL may only be set aside when nothing else can have caused it:
 
     * the status is FAIL, never TIMEOUT -- a timeout stays a timeout;
-    * the exit code is exactly 1 (``SystemExit(1)``); a negative code is a signal
-      (segfault, kill) and anything else is not the scripts' failure exit;
+    * the exit code is exactly 1 (``SystemExit(1)``), or the process exits 0 and
+      the runner explicitly derived the failure from the CSV rows;
     * stderr carries no Python traceback (an exception also exits 1);
     * this variant has all its rows, when the expected count is known;
     * some row outside ``own_rows`` failed, so the exit 1 has a recorded cause.
@@ -4141,7 +4172,10 @@ def _parent_failure_explained_by_other_rows(
     if str(phase_result.get("status") or "").strip().upper() != "FAIL":
         return None
     returncode = phase_result.get("returncode", phase_result.get("exit_code"))
-    if returncode != 1:
+    if returncode == 0 and phase_result.get("status_from_rows"):
+        if expected_row_count is None:
+            return None
+    elif returncode != 1:
         return None
     if _parent_stderr_has_traceback(phase_result) is not False:
         return None
@@ -4304,8 +4338,10 @@ def _delivery_performance_phase(
             and str(_row_dtype_value(row)).lower() in _DELIVERY_PERF_DTYPES[dtype]
         ]
         variant_rows = own_rows
+        matrix_count = phase_result.get("input_matrix_count")
         explained_by = _parent_failure_explained_by_other_rows(
-            phase_result, own_rows
+            phase_result, own_rows,
+            matrix_count if phase_result.get("status_from_rows") and isinstance(matrix_count, int) else None,
         )
         if explained_by:
             _set_aside_parent_failure(result, explained_by)

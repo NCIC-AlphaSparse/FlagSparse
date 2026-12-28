@@ -24,6 +24,7 @@ from pathlib import Path
 
 import torch
 
+import reference_utils
 from benchmark_utils import ACCEL, accelerator_device
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -189,6 +190,17 @@ def _pytorch_reference(data, indices, indptr, x, shape, dtype, op):
     else:
         raise ValueError(f"unsupported op: {op}")
     return out.to(dtype)
+
+
+def _scipy_reference(data, indices, indptr, x, shape, dtype, op):
+    """CPU reference for backends without PyTorch sparse matrix multiply."""
+    ref_dtype = reference_utils.reference_dtype(dtype)
+    # CSC(A) shares its compressed arrays with CSR(A.T).
+    matrix = reference_utils.scipy_csr(
+        data, indices, indptr, shape[::-1], ref_dtype
+    ).transpose()
+    result = reference_utils.spmv(matrix, x, ref_dtype, op=op)
+    return reference_utils.as_torch_at(result, dtype, data.device)
 
 
 def _allclose_error_ratio(actual, expected, atol, rtol):
@@ -422,7 +434,12 @@ def _run_one_case(
         }
     )
     try:
-        y_ref = _pytorch_reference(data, indices, indptr, x, shape, dtype, op)
+        reference = (
+            _scipy_reference
+            if ast_ops._use_scipy_accuracy_reference()
+            else _pytorch_reference
+        )
+        y_ref = reference(data, indices, indptr, x, shape, dtype, op)
         err = _allclose_error_ratio(csc["out"], y_ref, atol, rtol)
     except Exception as exc:
         base_row["error"] = f"reference failed after CSC run: {exc}"

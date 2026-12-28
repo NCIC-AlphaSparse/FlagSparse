@@ -21,11 +21,10 @@ Runtime dependencies (install when needed):
 pip install torch triton cupy-cuda12x
 ```
 
-## Reproducing the delivery run (20 variants, 10 matrices)
+## Reproducing the delivery run (96 variants, 10 matrices)
 
-This is the run whose `summary.json` is the deliverable: **accuracy and performance for the 20
-registered delivery variants** in `conf/operators.yaml` (`delivery_variants`): gather and scatter
-in f16/f32/f64/c32/c64, and spmv_csr, spmv_coo, spmm_csr, spmm_coo, sddmm_csr in f32/f64.
+This is the run whose `summary.json` is the deliverable: **accuracy and performance for the 96
+registered delivery variants** across 15 parent operators in `conf/operators.yaml` (`delivery_variants`).
 Performance is measured on **10 MatrixMarket matrices** (`delivery_matrices` in `conf/operators.yaml`)
 with 5 warmup and 20 timed iterations. `--benchmark-input` still takes the directory holding the
 30 delivery `.mtx` files: `--delivery-only` keeps only the 10 listed ones, so no extra option is
@@ -43,12 +42,12 @@ timeout -s KILL 21600 python3 run_flagsparse_pytest.py \
   --benchmark-input <dir with the 30 .mtx> --benchmark-warmup 5 --benchmark-iters 20 \
   --results-dir pytest_results_<backend>_delivery
 
-python3 tools/delivery_table.py pytest_results_<backend>_delivery      # 20-row table, exit 1 if any is missing
+python3 tools/delivery_table.py pytest_results_<backend>_delivery      # 96-row table, exit 1 if any is missing
 ```
 
 | Flag | Why it is not optional |
 |---|---|
-| `--delivery-only` | Runs exactly the 7 parents behind the 20 variants, narrows each benchmark sweep to the delivery axes (int32 indices, `non` op), and keeps only the 10 delivery matrices of the input directory. Without it the runner reads the 18-operator superset and the full int64/trans/conj grid |
+| `--delivery-only` | Runs the 15 parents behind the 96 variants, narrows classic benchmark sweeps to delivery dtypes and axes, includes tagged delivery variants, and keeps the 10 delivery matrices of the input directory |
 | `--mode normal` | `quick` keeps one shape per class, drops ~40% of the cases and skips the two historically failing ones |
 | `--timeout 3600` | Per operator per phase (per matrix for per-matrix routes). The default `0` never gives up on a hung kernel |
 | outer `timeout -s KILL` | A hung kernel blocks in the driver; Ctrl-C does not reach it |
@@ -223,7 +222,7 @@ python tests/test_spmm_coo.py $M --warmup 2 --iters 5
 Make sure no other job is competing for the GPU before trusting the timings.
 
 **5. Unified runner.** For the delivery run use the command in
-[Reproducing the delivery run](#reproducing-the-delivery-run-20-variants-10-matrices). Its
+[Reproducing the delivery run](#reproducing-the-delivery-run-96-variants-10-matrices). Its
 `--timeout 3600` keeps a hung operator from stalling the sweep: the operator is recorded as
 `Timeout` and the run moves on. SpSV/SpSM, which deadlock on DCU, are no longer in the delivery list,
 but an explicit `--ops spsv_csr,...` still reaches them; `--gpus 0,1` does not help there on its own:
@@ -236,8 +235,8 @@ confirm hipSPARSE was actually selected, known limits, and a troubleshooting tab
 
 ### Running the tests on MetaX / MACA C550
 
-For the **delivery run** (20 variants) use the command in
-[Reproducing the delivery run](#reproducing-the-delivery-run-20-variants-10-matrices) with the
+For the **delivery run** (96 variants) use the command in
+[Reproducing the delivery run](#reproducing-the-delivery-run-96-variants-10-matrices) with the
 MetaX settings from its table; [docs/MACA.md](docs/MACA.md) §0.5 has the exact command.
 
 The command below is a different thing: a **full sweep** of the other operators as well
@@ -303,7 +302,7 @@ baseline, not this PyTorch CSC baseline. The COO path remains a correctness refe
 ### Running the tests on Ascend 910B
 
 Only NPU cards 6 and 7 may be used. The delivery run is the command in
-[Reproducing the delivery run](#reproducing-the-delivery-run-20-variants-10-matrices) with the
+[Reproducing the delivery run](#reproducing-the-delivery-run-96-variants-10-matrices) with the
 Ascend settings from its table; [docs/ASCEND.md](docs/ASCEND.md) has the exact command, the
 five operators that are benchmarked against PyTorch-NPU (the rest are capability probes),
 environment checks and known limits.
@@ -339,7 +338,7 @@ python run_flagsparse_performance.py --ops spmv_csr,spmm_csr --benchmark-input m
 python run_flagsparse_pytest.py --phase both --mode quick --gpus 0,1 --benchmark-input matrix --results-dir pytest_results
 ```
 
-By default, `run_flagsparse_accuracy.py` and `run_flagsparse_performance.py` read operator ids from `conf/operators.yaml`, filter by `--stages`, and distribute operators across `--gpus`. `run_flagsparse_pytest.py --phase both` remains available when one command should run both phases. `--ops` and `--op-list` override the YAML selection. The default sweep excludes manual-test entries `alpha_spmm_alg1` and `spmv_coo_tocsr`; include them explicitly with `--ops` or `--op-list` when needed. Helper APIs such as `spsv_descriptor_api` and `sparse_format_constructors` are not operator test entries.
+By default, `run_flagsparse_accuracy.py` and `run_flagsparse_performance.py` read the 15 delivery parent operator ids from the `ops` list in `conf/operators.yaml`, filter by `--stages`, and distribute operators across `--gpus`. `run_flagsparse_pytest.py --phase both` remains available when one command should run both phases. `--ops` and `--op-list` override the YAML selection. Operators with existing standalone tests in `manual_ops`, such as `alpha_spmm_alg1`, `spmm_bell`, and `spmv_coo_tocsr`, can be selected explicitly.
 
 The accuracy phase launches `pytest tests/pytest -m <operator marker> --mode quick|normal --record json --output <op>/accuracy_result.json` and uses synthetic CUDA data. The performance phase launches the configured `tests/test_*.py` benchmark command for each operator; MatrixMarket-backed commands receive `--benchmark-input` (default `tests/data`, or pass `matrix` for the local matrix directory), and the CSV output is also normalized into a FlagGems-style `<op>/performance_result.json`. Results are written under `pytest_results_<timestamp>/` unless `--results-dir` is provided. Each operator directory contains `accuracy_stdout.log`, `accuracy_stderr.log`, `accuracy_result.json`, `accuracy_detail.json`, `performance_stdout.log`, `performance_stderr.log`, `performance.csv`, `performance_result.json`, and `performance_detail.json` when those phases run. The root `summary.json` uses the FlagGems `timestamp` / `env` / `result` structure. FlagSparse-only fields such as GPU id, commands, logs, totals, parsed pytest cases, and normalized benchmark records are kept in `summary_flat.json` and the per-operator `*_detail.json` files. `summary.csv` and optional `summary.xlsx` provide table-friendly views, and `result.html` is generated automatically for browser inspection. The generated `result.html` is rendered from `summary_flat.json`; `summary.json` remains the compact FlagGems-compatible summary for external tools.
 

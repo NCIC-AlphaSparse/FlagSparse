@@ -21,6 +21,7 @@
 
 Storage: sorted ``data, row, col`` plus optional ``seg_starts`` vector. Prepared
 gather routes additionally store row pointers; callers still provide COO arrays.
+Ascend FP32 reads the original COO order regardless of ``sort_by_row``.
 """
 
 from ._common import *
@@ -151,7 +152,8 @@ class PreparedCoo:
         self.data_trans = data_trans if data_trans is not None else data_non
         self.row_trans = row_trans if row_trans is not None else col_non
         self.col_trans = col_trans if col_trans is not None else row_non
-        if _is_ascend_runtime():
+        native_fp32 = _ascend_native_coo_fp32(data_non)
+        if _is_ascend_runtime() and not native_fp32:
             self.row_non = self.row_non.to(torch.int64).contiguous()
             self.col_non = self.col_non.to(torch.int64).contiguous()
             self.row_trans = self.row_trans.to(torch.int64).contiguous()
@@ -170,7 +172,7 @@ class PreparedCoo:
         self.sell_choices = {}
         self.sell_times = {}
         self.mixed_plans = TensorPlanCache(maxsize=2) if _is_iluvatar_runtime() else None
-        if self.sort_by_row and self.data_trans.dtype in (
+        if self.sort_by_row and not native_fp32 and self.data_trans.dtype in (
             torch.float32,
             torch.complex64,
         ):
@@ -870,6 +872,11 @@ def _seg_starts_from_sorted_rows(row, nnz, device):
     )
 
 
+def _ascend_native_coo_fp32(data):
+    return (_is_ascend_runtime() and torch.is_tensor(data)
+            and data.device.type == "npu" and data.dtype == torch.float32)
+
+
 def _prepare_coo_tensors(data, row, col, shape, sort_by_row):
     if not all(torch.is_tensor(t) for t in (data, row, col)):
         raise TypeError("data, row, col must all be torch.Tensor")
@@ -892,7 +899,10 @@ def _prepare_coo_tensors(data, row, col, shape, sort_by_row):
     if col.dtype not in SUPPORTED_INDEX_DTYPES:
         raise TypeError("col dtype must be torch.int32 or torch.int64")
     index_dtype = torch.promote_types(row.dtype, col.dtype)
-    if sort_by_row:
+    native_fp32 = _ascend_native_coo_fp32(data)
+    if native_fp32:
+        kr, kc, seg = row, col, None
+    elif sort_by_row:
         data, kr, kc = _sort_coo_lex_inplace(data, row, col, n_cols)
         seg = _seg_starts_from_sorted_rows(kr, data.numel(), data.device)
     else:
@@ -901,11 +911,10 @@ def _prepare_coo_tensors(data, row, col, shape, sort_by_row):
         kc = col.to(index_dtype).contiguous()
         seg = None
     if data.numel() > 0:
-        row64 = kr.to(torch.int64)
-        col64 = kc.to(torch.int64)
-        if int(row64.min().item()) < 0 or int(row64.max().item()) >= n_rows:
+        check_row, check_col = (kr, kc) if native_fp32 else (kr.to(torch.int64), kc.to(torch.int64))
+        if int(check_row.min().item()) < 0 or int(check_row.max().item()) >= n_rows:
             raise IndexError("row indices out of range")
-        if int(col64.min().item()) < 0 or int(col64.max().item()) >= n_cols:
+        if int(check_col.min().item()) < 0 or int(check_col.max().item()) >= n_cols:
             raise IndexError("col indices out of range")
     return data, kr, kc, seg
 
@@ -920,7 +929,7 @@ def prepare_spmv_coo(
     op=None,
     index_fallback_policy="auto",
 ):
-    """Cache sorted COO + row-run ``seg_starts`` when ``sort_by_row``. No ``indptr``."""
+    """Cache sorted COO and row runs, except Ascend FP32 which keeps the input order."""
     index_fallback_policy = _normalize_spmv_coo_index_fallback_policy(
         index_fallback_policy
     )
@@ -932,7 +941,7 @@ def prepare_spmv_coo(
         data, row, col, shape, sort_by_row
     )
     trans_shape = (shape[1], shape[0])
-    if sort_by_row:
+    if sort_by_row and not _ascend_native_coo_fp32(data):
         data_trans, row_trans, col_trans, seg_trans = _prepare_coo_tensors(
             data,
             col,
@@ -1056,7 +1065,8 @@ def _resolve_spmv_coo_launch(prepared, op):
     ):
         data = data.conj()
         if hasattr(data, "resolve_conj"):
-            data = data.resolve_conj()
+            if not (_is_ascend_runtime() and data.dtype == torch.complex64):
+                data = data.resolve_conj()
     return _PreparedCooLaunch(
         data=data,
         row=prepared.row_trans,
@@ -1088,6 +1098,8 @@ def _validate_x_coo(x, prepared):
         raise ValueError(f"x length must be n_cols={prepared.n_cols}, got {x.numel()}")
     if x.device != prepared.data.device:
         raise ValueError("x must be on the same device as sparse matrix data")
+    if _is_ascend_runtime() and x.dtype in (torch.float32, torch.complex64):
+        return x
     return x.contiguous()
 
 
@@ -1644,7 +1656,39 @@ def flagsparse_spmv_coo(
         _ACCEL.synchronize()
         t0 = time.perf_counter()
     if _is_ascend_runtime():
-        y = _ascend_spmv_coo_index_add(launch, x)
+        from . import _ascend_mixed, _ascend_spmx
+
+        y = None
+        if (launch.data.dtype == torch.float32
+                and _ascend_mixed.can_run(
+                    launch.data, x, launch.n_rows, torch.float32, launch.row, launch.col
+                )):
+            y = _ascend_mixed.coordinate(
+                launch.data, launch.row, launch.col, x, launch.n_rows,
+                acc_dtype=torch.float32,
+                result_dtype=torch.complex64 if x.dtype == torch.complex64 else torch.float32,
+                fast_spmv=_spmv_coo_op_transposes(launch.op),
+            )
+        elif launch.data.dtype == torch.complex64:
+            conjugate = prepared is not None and launch.op == SPMV_COO_OP_CONJ_TRANS
+            y = _ascend_mixed.complex_coordinate(
+                prepared.data_trans if conjugate else launch.data,
+                launch.row, launch.col, x, launch.n_rows, conjugate=conjugate,
+            )
+        if y is None and _ascend_spmx.can_run(launch.data, x, launch.n_rows, allow_negative=True):
+            fast_fp32 = launch.data.dtype == torch.float32 and _ascend_spmx.fits_narrow(
+                launch.data, x, launch.n_rows,
+            )
+            run = _ascend_spmx.run_spmv_coo_fp32 if fast_fp32 else _ascend_spmx.run
+            y = run(launch.data, launch.row, launch.col, x, launch.n_rows)
+        if y is None:
+            if launch.data.dtype in (torch.float16, torch.bfloat16) and launch.data.dtype == x.dtype:
+                y = _mixed_spmx._ascend_mixed_product(
+                    launch.data, launch.row, launch.col, x, (launch.n_rows, launch.n_cols),
+                    launch.data.dtype, torch.float32, coordinate=True,
+                )
+            if y is None:
+                y = _ascend_spmv_coo_index_add(launch, x)
     else:
         # The gather kernel owns its R/K/warp geometry. COO atomic launch
         # overrides are unused on this route, so avoid resolving them per call.

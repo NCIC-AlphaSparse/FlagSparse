@@ -40,7 +40,7 @@ performance_baseline:
   default: none
 
 # REPORTING SCOPE. `reporting` says whether a variant belongs to the delivery
-# list (fork/list.xlsx, 20 variants) or is merely retained.
+# list (11 entries of the original fork/list.xlsx scope) or is merely retained.
 #
 #   delivery  in the delivery list; appears in the default report.
 #   retained  implemented and covered by ctest/accuracy, but NOT in the delivery
@@ -49,7 +49,7 @@ performance_baseline:
 #             default report instead.
 #
 # `delivery_dtypes` narrows it when only some dtypes are in the list (spmv_csr
-# delivers f32/f64 while the kernel also does complex). Absent means "all of
+# delivers f32 while the kernel also supports f64 and complex). Absent means "all of
 # `dtypes`". The delivery scope here must match `delivery_variants` in the
 # repo-root conf/operators.yaml; tests/ci/test_delivery_variant_registry.py
 # checks it.
@@ -80,10 +80,10 @@ operators:
     # f16 is in the delivery list; bf16 is supported by the kernel but is not
     # part of it, so it is left out here rather than measured and then filtered.
     # i8 gather -- implemented (dispatch is dtype-generic, see
-    # src/ops/gather_scatter.cpp) but not in the 20-variant delivery list, hence
+    # src/ops/gather_scatter.cpp) but outside the original delivery scope, hence
     # delivery_dtypes below excludes it.
     dtypes: [f16, f32, f64, c64, c128, i8]
-    delivery_dtypes: [f16, f32, f64, c64, c128]
+    delivery_dtypes: [f16, f32, c64]
     index_types: [int]
     kernel_module: flagsparse_codegen/gather_scatter.py
     kernel_name: [gather_real_kernel, gather_complex_kernel]
@@ -106,7 +106,7 @@ operators:
     # part of it, so it is left out here rather than measured and then filtered.
     # i8 is scatter_i8_int -- see the matching note on `gather` above.
     dtypes: [f16, f32, f64, c64, c128, i8]
-    delivery_dtypes: [f16, f32, f64, c64, c128]
+    delivery_dtypes: [f16, f32, c64]
     index_types: [int]
     kernel_module: flagsparse_codegen/gather_scatter.py
     kernel_name: [scatter_real_kernel, scatter_complex_kernel]
@@ -159,7 +159,7 @@ operators:
     tests: [ctest/accuracy/test_spmv.cpp, ctest/benchmark/test_spmv.cpp]
     status: implemented
     reporting: delivery
-    delivery_dtypes: [f32, f64]   # complex is implemented, not delivered
+    delivery_dtypes: [f32]   # f64 and complex remain implemented
     notes: >
       In addition to the same-dtype kernels listed above, mixed_spmx.py supplies
       i8->i32/i8->f32, f16->f32, and real-f32 matrix by complex64 vector
@@ -189,7 +189,7 @@ operators:
     tests: [ctest/accuracy/test_spmv.cpp, ctest/benchmark/test_spmv.cpp]
     status: implemented
     reporting: delivery
-    delivery_dtypes: [f32, f64]   # complex is implemented, not delivered
+    delivery_dtypes: [f32]   # f64 and complex remain implemented
     notes: >
       The deterministic segment route, run with SEG_IS_ROW=True so seg_starts is
       a full row-offsets array and a row with no nonzeros still picks up beta*y.
@@ -335,7 +335,7 @@ operators:
     tests: [ctest/accuracy/test_spmm.cpp, ctest/benchmark/test_spmm.cpp]
     status: implemented
     reporting: delivery
-    delivery_dtypes: [f32, f64]   # complex is implemented, not delivered
+    delivery_dtypes: [f32]   # f64 and complex remain implemented
     notes: >
       Both dense operands carry explicit strides, so FLAGSPARSE_ORDER_COL and
       op(B) = B^T are the same kernel with different strides -- the column-major
@@ -370,7 +370,7 @@ operators:
     tests: [ctest/accuracy/test_spmm.cpp, ctest/benchmark/test_spmm.cpp]
     status: implemented
     reporting: delivery
-    delivery_dtypes: [f32, f64]   # complex is implemented, not delivered
+    delivery_dtypes: [f32]   # f64 and complex remain implemented
     notes: >
       The rowrun route only. Unlike CSR this one needs scratch:
       flagsparseSpMM_bufferSize reports rows + 1 int32 for a row-offsets array,
@@ -456,7 +456,7 @@ operators:
     # sddmm_csr_complex wrapper and accepts real alpha/beta, matching the
     # underlying Python kernel's scalar contract.
     dtypes: [f32, f64, f16, c32]
-    delivery_dtypes: [f32, f64]
+    delivery_dtypes: [f32]
     mixed_dtypes: [f16f32]
     index_types: [int]
     ops: [non, trans]           # for BOTH dense operands; conj pending

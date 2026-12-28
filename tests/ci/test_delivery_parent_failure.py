@@ -162,6 +162,18 @@ def test_classic_other_dtype_failure_does_not_fail_this_dtype():
     assert f64["status"] == "FAIL"
 
 
+def test_complete_ascend_dtype_keeps_pass_when_a_different_dtype_errors():
+    first = _classic_row("float32")
+    second = dict(first, matrix="b.mtx")
+    failed = _classic_row("float64", status="ERROR")
+    partial = _phase([first, failed], returncode=0) | {"status_from_rows": True}
+    complete = partial | {"records": [first, second, failed]}
+
+    assert runner._delivery_performance_phase(partial, "f32")["status"] == "FAIL"
+    assert runner._delivery_performance_phase(complete, "f32")["status"] == "PASS"
+    assert runner._delivery_performance_phase(complete, "f64")["status"] == "FAIL"
+
+
 def test_classic_value_dtype_error_fails_the_matching_variant():
     row = _classic_row("complex64", status="ERROR")
     row["value_dtype"] = row.pop("dtype")

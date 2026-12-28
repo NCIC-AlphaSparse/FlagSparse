@@ -34,8 +34,7 @@ Backend notes:
   per-thread private memory stays small (MetaX caps it at 4 KB).
 - Complex vectors are read as interleaved real/imag planes: no complex indexing,
   which Moore Threads lacks.
-- Ascend's Triton lacks the pieces these kernels use, so it takes a torch_npu
-  ``index_add_`` path (complex added as two real planes).
+- Ascend uses row-owned Triton for FP16, BF16, INT8, and FP32-by-complex64.
 """
 
 from ._common import *
@@ -74,6 +73,50 @@ _MUSA_CSR_INPUT_CACHE = MusaTensorPlanCache(maxsize=16)
 _MUSA_CSR_TRANS_CACHE = TensorPlanCache(maxsize=16)
 
 
+def _ascend_mixed_product(data, first, second, dense, shape, result_dtype, acc_dtype,
+                          *, coordinate=False, transpose=False, cache=None, dense_layout="row", meta=None):
+    if not _is_ascend_runtime():
+        return None
+    from . import _ascend_mixed
+
+    n_rows = shape[1] if transpose else shape[0]
+    if not _ascend_mixed.can_run(data, dense, n_rows, acc_dtype, first, second):
+        result = _ascend_mixed.scatter_product(
+            data, first, second, dense, n_rows, acc_dtype, result_dtype, coordinate=coordinate,
+            transpose=transpose, major_size=None if coordinate else shape[0], dense_layout=dense_layout,
+        )
+        if result is not None and meta is not None:
+            meta.update(execution_path="triton", implementation="ascend_spmx_scatter")
+        return result
+    if meta is not None:
+        meta.update(execution_path="triton", implementation="ascend_spmm_rows")
+    fast_spmv = dense.ndim == 1 and data.dtype in (torch.float16, torch.bfloat16, torch.int8)
+    if coordinate:
+        rows, cols = (second, first) if transpose else (first, second)
+        return _ascend_mixed.coordinate(
+            data, rows, cols, dense, n_rows, acc_dtype=acc_dtype, result_dtype=result_dtype,
+            cache=cache, dense_layout=dense_layout, fast_spmv=fast_spmv,
+        )
+    return _ascend_mixed.compressed(
+        data, first, second, dense, shape, transpose=transpose, acc_dtype=acc_dtype,
+        result_dtype=result_dtype, cache=cache, dense_layout=dense_layout,
+        fast_spmv=fast_spmv,
+    )
+
+
+def _ascend_prepared_product(prepared, dense, first, second, *, coordinate=False,
+                             transpose=False, shape=None):
+    meta = {} if dense.ndim == 2 else None
+    result = _ascend_mixed_product(
+        prepared.data, first, second, dense, prepared.shape if shape is None else shape,
+        prepared.result_dtype, prepared.acc_dtype, coordinate=coordinate,
+        transpose=transpose, cache=prepared.ascend_rows_cache, meta=meta,
+    )
+    if result is not None and meta is not None:
+        prepared.ascend_meta = meta
+    return result
+
+
 def _ascend_csc_gather(values, order):
     if _is_ascend_runtime() and not values.is_complex() and values.ndim == 2:
         return torch.nn.functional.embedding(order, values)
@@ -106,6 +149,7 @@ class PreparedCsrMixedSpmv:
         "rhs_compute", "rhs_version",
         "iluvatar_ell_plan",
         "op",
+        "ascend_rows_cache",
     )
 
     def __init__(self, data, indices, indptr, shape, result_dtype, acc_dtype,
@@ -126,6 +170,7 @@ class PreparedCsrMixedSpmv:
         self.route = route
         self.bucket_plan = bucket_plan
         self.nnz_plan = nnz_plan
+        self.ascend_rows_cache = TensorPlanCache(maxsize=1) if _is_ascend_runtime() else None
         if _is_ascend_runtime():
             self.ascend_rows = _csr_row_ids(indptr, self.n_rows, data.numel())
             self.ascend_cols = indices.to(torch.int64).contiguous()
@@ -158,6 +203,7 @@ class PreparedCsrSpmmMixed:
         "runner",
         "ascend_meta",
         "op",
+        "ascend_rows_cache",
     )
 
     def __init__(self, data, indices, indptr, shape, result_dtype, acc_dtype, op="non"):
@@ -177,6 +223,7 @@ class PreparedCsrSpmmMixed:
             self.n_rows, self.n_cols = self.n_cols, self.n_rows
         self.runner = None
         self.ascend_meta = {}
+        self.ascend_rows_cache = TensorPlanCache(maxsize=1) if _is_ascend_runtime() else None
 
 
 class PreparedCooSpmmMixed:
@@ -192,6 +239,7 @@ class PreparedCooSpmmMixed:
         "acc_data",
         "runner",
         "ascend_meta",
+        "ascend_rows_cache",
     )
 
     def __init__(self, data, row, col, shape, result_dtype, acc_dtype):
@@ -205,6 +253,7 @@ class PreparedCooSpmmMixed:
         self.acc_data = data.to(acc_dtype).contiguous()
         self.runner = None
         self.ascend_meta = {}
+        self.ascend_rows_cache = TensorPlanCache(maxsize=1) if _is_ascend_runtime() else None
 
 
 class PreparedCscSpmmMixed:
@@ -221,6 +270,7 @@ class PreparedCscSpmmMixed:
         "acc_data",
         "runner",
         "ascend_meta",
+        "ascend_rows_cache",
     )
 
     def __init__(self, data, indices, indptr, shape, result_dtype, acc_dtype):
@@ -235,6 +285,7 @@ class PreparedCscSpmmMixed:
         self.acc_data = data.to(acc_dtype).contiguous()
         self.runner = None
         self.ascend_meta = {}
+        self.ascend_rows_cache = TensorPlanCache(maxsize=1) if _is_ascend_runtime() else None
 
 
 def _requested_out_dtype(out, out_dtype):
@@ -720,6 +771,12 @@ def spmv_csr_mixed_prepared(prepared, x, *, out=None, return_time=False):
         raise ValueError("out shape/dtype/device does not match the prepared CSR result")
     if prepared.route == "call":
         if _is_ascend_runtime():
+            t0 = _start(return_time)
+            y = _ascend_prepared_product(
+                prepared, x, prepared.indices, prepared.indptr, transpose=prepared.op == "trans",
+            )
+            if y is not None:
+                return _finish(y, out, t0, return_time)
             x = x.contiguous()
             rhs = x
             rhs_dtype = x.dtype if _is_complex_dtype(x.dtype) else prepared.acc_dtype
@@ -1484,8 +1541,13 @@ def spmv_csr_mixed(data, indices, indptr, x, shape, *, op=None, transpose=None,
                                 fmt, result_dtype, out=out)
         if y is not None:
             return _finish(y, out, t0, return_time)
-    cols, ptr = _index32(indices.contiguous()), _index32(indptr.contiguous())
     t0 = _start(return_time)
+    y = _ascend_mixed_product(
+        data, indices, indptr, x, (n_rows, n_cols), result_dtype, acc_dtype, transpose=op == "trans",
+    )
+    if y is not None:
+        return _finish(y, out, t0, return_time)
+    cols, ptr = _index32(indices.contiguous()), _index32(indptr.contiguous())
     if op == "trans":
         if _CUDA_DIRECT_LAUNCH and data.device.type == "cuda":
             from ._cuda_sparse import csr_spmv, transpose_topology
@@ -1876,6 +1938,12 @@ def spmv_coo_mixed(data, row, col, x, shape, *, op=None, transpose=None,
     sources = (data, row, col)
     data, x = data.contiguous(), x.contiguous()
     t0 = _start(return_time)
+    y = _ascend_mixed_product(
+        data, row, col, x, (n_rows, n_cols), result_dtype, acc_dtype,
+        coordinate=True, transpose=op == "trans",
+    )
+    if y is not None:
+        return _finish(y, out, t0, return_time)
     if (_is_rocm_runtime() and row.dtype in (torch.int32, torch.int64)
             and col.dtype in (torch.int32, torch.int64)
             and ((data.dtype == torch.float32 and x.dtype == result_dtype == torch.complex64)
@@ -2199,9 +2267,14 @@ def spmm_csr_mixed(data, indices, indptr, B, shape, *, op=None, transpose=None,
     n_dense = int(B.shape[1])
     if out is not None and (tuple(out.shape) != (n_out, n_dense) or out.device != B.device):
         raise ValueError("out shape/device must match the CSR SpMM result")
+    t0 = _start(return_time)
+    C = _ascend_mixed_product(
+        data, indices, indptr, B, (n_rows, n_cols), result_dtype, acc_dtype, transpose=op == "trans",
+    )
+    if C is not None:
+        return _finish(C, out, t0, return_time)
     data = data.contiguous()
     cols, ptr = _index32(indices.contiguous()), _index32(indptr.contiguous())
-    t0 = _start(return_time)
     if _CUDA_DIRECT_LAUNCH and data.device.type == "cuda":
         from ._cuda_sparse import csr_spmm, transpose_topology
 
@@ -2388,6 +2461,11 @@ def spmm_csr_mixed_prepared(prepared, B, *, out=None):
         or out.device != B.device
     ):
         raise ValueError("out shape/dtype/device must match the CSR SpMM result")
+    result = _ascend_prepared_product(
+        prepared, B, prepared.indices, prepared.indptr, transpose=prepared.op == "trans",
+    )
+    if result is not None:
+        return _finish(result, out, None, False)
     dense = B if B.dtype == prepared.acc_dtype else B.to(prepared.acc_dtype)
     if _is_ascend_runtime() and prepared.runner is None:
         ascend_n_rows = prepared.n_rows
@@ -2476,6 +2554,9 @@ def spmm_coo_mixed_prepared(prepared, B, *, out=None):
         or out.device != B.device
     ):
         raise ValueError("out shape/dtype/device must match the COO SpMM result")
+    result = _ascend_prepared_product(prepared, B, prepared.row, prepared.col, coordinate=True)
+    if result is not None:
+        return _finish(result, out, None, False)
     dense = B if B.dtype == prepared.acc_dtype else B.to(prepared.acc_dtype)
     if _is_ascend_runtime() and prepared.runner is None:
         ascend_n_rows = prepared.n_rows
@@ -2566,6 +2647,12 @@ def spmm_csc_mixed_prepared(prepared, B, *, out=None):
         or out.device != B.device
     ):
         raise ValueError("out shape/dtype/device must match the CSC SpMM result")
+    result = _ascend_prepared_product(
+        prepared, B, prepared.indices, prepared.indptr, transpose=True,
+        shape=prepared.shape[::-1],
+    )
+    if result is not None:
+        return _finish(result, out, None, False)
     dense = B if B.dtype == prepared.acc_dtype else B.to(prepared.acc_dtype)
     if _is_ascend_runtime() and prepared.runner is None:
         ascend_n_rows = prepared.n_rows
@@ -2705,16 +2792,21 @@ def spmm_coo_mixed(data, row, col, B, shape, *, op=None, transpose=None,
             values, cols, ptr, B, shape, out=out, out_dtype=result_dtype,
             return_time=return_time,
         )
-    data = data.contiguous()
-    rows, cols = _index32(row.contiguous()), _index32(col.contiguous())
     t0 = _start(return_time)
+    C = _ascend_mixed_product(
+        data, row, col, B, (n_rows, n_cols), result_dtype, acc_dtype, coordinate=True,
+    )
+    if C is not None:
+        return _finish(C, out, t0, return_time)
     if _is_ascend_runtime():
         C = torch.zeros(n_rows, n_dense, dtype=acc_dtype, device=B.device)
         C.index_add_(
-            0, rows.to(torch.int64),
-            data.to(acc_dtype).unsqueeze(1) * B.index_select(0, cols.to(torch.int64)).to(acc_dtype),
+            0, row.to(torch.int64),
+            data.to(acc_dtype).unsqueeze(1) * B.index_select(0, col.to(torch.int64)).to(acc_dtype),
         )
         return _finish(C.to(result_dtype), out, t0, return_time)
+    data = data.contiguous()
+    rows, cols = _index32(row.contiguous()), _index32(col.contiguous())
     if _is_iluvatar_runtime():
         sources = (data, row, col)
         options = (n_rows, n_cols)

@@ -200,7 +200,9 @@ class PreparedCscSpmv:
             else info["device_warp_size"]
         )
         self.ascend_state = None
-        if _is_ascend_runtime():
+        if _is_ascend_runtime() and (
+            data.device.type != "npu" or data.dtype != torch.float32 or self.transpose
+        ):
             _refresh_ascend_spmv_csc(self)
 
 
@@ -373,7 +375,7 @@ def _spmv_csc_trans_complex_kernel(
     tl.store(y_ri_ptr + col * 2 + 1, out_im)
 
 
-def _prepare_spmv_csc_matrix(data, indices, indptr, shape):
+def _prepare_spmv_csc_matrix(data, indices, indptr, shape, *, preserve_views=False):
     if not all(torch.is_tensor(t) for t in (data, indices, indptr)):
         raise TypeError("data, indices, indptr must all be torch.Tensor")
     if data.ndim != 1 or indices.ndim != 1 or indptr.ndim != 1:
@@ -397,9 +399,10 @@ def _prepare_spmv_csc_matrix(data, indices, indptr, shape):
         raise TypeError("indices dtype must be torch.int32 or torch.int64")
     if indptr.dtype not in SUPPORTED_INDEX_DTYPES:
         raise TypeError("indptr dtype must be torch.int32 or torch.int64")
-    data = data.contiguous()
-    indices = indices.contiguous()
-    indptr = indptr.contiguous()
+    if not preserve_views:
+        data = data.contiguous()
+        indices = indices.contiguous()
+        indptr = indptr.contiguous()
     if indptr.numel() > 0:
         if int(indptr[0].item()) != 0:
             raise ValueError("indptr must start at zero")
@@ -433,6 +436,7 @@ def prepare_spmv_csc(
 
     Ascend int8 inputs accumulate in int32 by default, or float32 when the run
     requests that output. Converted operands refresh after in-place writes.
+    Ascend FP32 non-transpose uses the original CSC arrays.
     """
     index_fallback_policy = _normalize_spmv_csc_index_fallback_policy(
         index_fallback_policy
@@ -440,8 +444,10 @@ def prepare_spmv_csc(
     op_code = _normalize_spmv_csc_op(op, transpose=transpose)
     if op is not None and bool(transpose) and op_code == SPMV_CSC_OP_NON:
         raise ValueError("transpose=True conflicts with op=non")
+    native_fp32 = (_is_ascend_runtime() and op_code == SPMV_CSC_OP_NON
+                   and torch.is_tensor(data) and data.device.type == "npu" and data.dtype == torch.float32)
     data, indices, indptr, n_rows, n_cols, col_lengths, max_col_nnz = (
-        _prepare_spmv_csc_matrix(data, indices, indptr, shape)
+        _prepare_spmv_csc_matrix(data, indices, indptr, shape, preserve_views=native_fp32)
     )
     block_nnz_use = int(block_nnz)
     if block_nnz_use <= 0:
@@ -474,7 +480,7 @@ def prepare_spmv_csc(
     # (a structural conversion, so outside any timed window) rather than binary-searched
     # per launch; see _spmv_csc_non_real_nnzpar_kernel for why.
     col_ids = None
-    if int(data.numel()) > 0 and not _spmv_csc_op_transposes(op_code):
+    if int(data.numel()) > 0 and not _spmv_csc_op_transposes(op_code) and not native_fp32:
         try:
             if _is_ascend_runtime():
                 # A CSC indptr runs over columns, so its "row ids" are column ids.
@@ -548,7 +554,8 @@ def prepare_spmv_csc(
     )
     if _is_ascend_runtime() and x is not None:
         rhs = _validate_spmv_csc_x(x, prepared, op_code)
-        prepared.ascend_state["rhs"] = (rhs, _ascend_spmv_csc_operand(rhs), _ascend_tensor_version(rhs))
+        if prepared.ascend_state is not None:
+            prepared.ascend_state["rhs"] = (rhs, _ascend_spmv_csc_operand(rhs), _ascend_tensor_version(rhs))
     return prepared
 
 
@@ -566,6 +573,8 @@ def _validate_spmv_csc_x(x, prepared, op_code):
         raise ValueError(f"x length must be {expected}, got {x.numel()}")
     if x.device != prepared.data.device:
         raise ValueError("x must be on the same device as sparse matrix data")
+    if _is_ascend_runtime() and x.dtype in (torch.float32, torch.complex64):
+        return x
     return x.contiguous()
 
 
@@ -679,7 +688,14 @@ def _refresh_ascend_spmv_csc(prepared):
         if prepared.data.dtype in (torch.float16, torch.bfloat16, torch.float32) and prepared.op == SPMV_CSC_OP_NON:
             order = torch.argsort(rows, stable=True)
             rows, cols = rows.index_select(0, order), cols.index_select(0, order)
-        state = {"rows": rows, "cols": cols, "order": order, "rhs": None}
+        state = {
+            "rows": rows,
+            "cols": cols,
+            "spmv_rows": rows.to(torch.int32).contiguous(),
+            "spmv_cols": cols.to(torch.int32).contiguous(),
+            "order": order,
+            "rhs": None,
+        }
         prepared.ascend_state = state
     values = _ascend_spmv_csc_operand(prepared.data)
     if state["order"] is not None:
@@ -948,6 +964,70 @@ def _spmv_csc_prepared_with_int32_indices(prepared, reason):
 
 def _run_spmv_csc_prepared_with_fallback(prepared, x, op_code):
     if _is_ascend_runtime():
+        from . import _ascend_spmx
+
+        transposed = _spmv_csc_op_transposes(op_code)
+        n_rows = prepared.n_cols if transposed else prepared.n_rows
+        if op_code == SPMV_CSC_OP_TRANS and prepared.data.dtype == x.dtype == torch.float32:
+            from . import _ascend_mixed
+
+            if _ascend_mixed.can_run(
+                prepared.data, x, n_rows, torch.float32,
+                prepared.kernel_indices, prepared.kernel_indptr,
+            ):
+                return _ascend_mixed.compressed(
+                    prepared.data, prepared.kernel_indices, prepared.kernel_indptr, x,
+                    (prepared.n_cols, prepared.n_rows), transpose=False,
+                    acc_dtype=torch.float32, result_dtype=torch.float32, fast_spmv=True,
+                )
+        row_owned = (
+            not (torch.is_grad_enabled() and (prepared.data.requires_grad or x.requires_grad))
+            and (
+                (
+                    prepared.data.dtype == torch.complex64
+                    and x.dtype == torch.complex64
+                ) or (
+                    prepared.data.dtype == torch.float32
+                    and x.dtype == torch.float32
+                    and op_code == SPMV_CSC_OP_TRANS
+                )
+            )
+        )
+        if row_owned:
+            from . import _ascend_spmm_rows
+
+            dense = x.reshape(-1, 1)
+            if (not _ascend_spmm_rows.supports(prepared.data, dense)
+                    or not _ascend_spmx.fits_narrow(
+                        prepared.data, x, n_rows,
+                        prepared.kernel_indices, prepared.kernel_indptr,
+                    )):
+                return _ascend_spmv_csc_torch(prepared, x, op_code)
+            values = prepared.data.conj() if op_code == SPMV_CSC_OP_CONJ_TRANS else prepared.data
+            if transposed:
+                columns, ptr, order = prepared.kernel_indices, prepared.kernel_indptr, None
+            else:
+                columns, ptr, order = _ascend_spmm_rows.csc_topology(
+                    prepared.kernel_indices, prepared.kernel_indptr,
+                    prepared.n_rows, prepared.n_cols, cache=None,
+                )
+            result = _ascend_spmm_rows.run_rows(
+                values, columns, ptr, dense, n_rows,
+                order=order, result_dtype=values.dtype,
+            )
+            return result.squeeze(1)
+        if not transposed and _ascend_spmx.can_run_spmv_csc_fp32(
+            prepared.data, prepared.kernel_indices, prepared.kernel_indptr, x, n_rows,
+        ):
+            return _ascend_spmx.run_spmv_csc_fp32(
+                prepared.data, prepared.kernel_indices, prepared.kernel_indptr, x, n_rows,
+            )
+        if _ascend_spmx.can_run(prepared.data, x, n_rows, allow_negative=True):
+            return _ascend_spmx.run(
+                prepared.data, prepared.kernel_indptr, prepared.kernel_indices, x, n_rows,
+                major_size=prepared.n_cols, swap=not transposed,
+                conjugate=op_code == SPMV_CSC_OP_CONJ_TRANS,
+            )
         return _ascend_spmv_csc_torch(prepared, x, op_code)
     try:
         return _triton_spmv_csc_kernel(prepared, x, op_code)
@@ -981,6 +1061,28 @@ def _spmv_csc_via_mixed(data, indices, indptr, x, shape, op_code, out, out_dtype
     if indptr.numel() != n_cols + 1 or data.numel() != indices.numel():
         raise ValueError("invalid CSC dimensions")
     timed = bool(return_time or return_meta)
+    if _is_ascend_runtime():
+        _mixed_spmx._check_1d((data, "data"), (indices, "indices"), (indptr, "indptr"), (x, "x"))
+        transposed = _spmv_csc_op_transposes(op_code)
+        n_in, n_out = (n_rows, n_cols) if transposed else (n_cols, n_rows)
+        if x.numel() != n_in:
+            raise ValueError("x shape does not match CSC operation")
+        if out is not None and (out.shape != (n_out,) or out.device != x.device):
+            raise ValueError("out shape/device must match the CSC SpMV result")
+        result_dtype, acc_dtype = _mixed_spmx._resolve_types(data.dtype, x.dtype, out, out_dtype, True)
+        start = _mixed_spmx._start(timed)
+        result = _mixed_spmx._ascend_mixed_product(
+            data, indices, indptr, x, (n_cols, n_rows), result_dtype, acc_dtype,
+            transpose=not transposed,
+        )
+        if result is not None:
+            result = _mixed_spmx._finish(result, out, start, timed)
+            if not return_meta:
+                return result
+            result, elapsed = result
+            meta = {"route": "ascend_mixed_rows", "execution_path": "triton",
+                    "compute_ms": elapsed, "op_total_ms": elapsed}
+            return (result, elapsed, meta) if return_time else (result, meta)
     if (_is_rocm_runtime() and data.dtype == x.dtype == torch.int8
             and op_code == SPMV_CSC_OP_NON
             and _mixed_spmx._requested_out_dtype(out, out_dtype) in (None, torch.int32)):
@@ -1289,17 +1391,45 @@ def flagsparse_spmv_csc(
     x = _validate_spmv_csc_x(x, prepared, op_code)
     ascend_out_dtype = None
     if _is_ascend_runtime() and prepared.data.dtype in (torch.float16, torch.bfloat16, torch.int8):
-        ascend_out_dtype, _ = _mixed_spmx._resolve_types(
+        ascend_out_dtype, ascend_acc_dtype = _mixed_spmx._resolve_types(
             prepared.data.dtype, x.dtype, out, out_dtype, False
         )
     do_timing = bool(return_time or return_meta)
     if do_timing:
         _ACCEL.synchronize()
         t0 = time.perf_counter()
+    ascend_mixed = False
+    ascend_fp32_rows = False
     if ascend_out_dtype is not None:
-        y = _ascend_spmv_csc_torch(prepared, x, op_code, ascend_out_dtype)
+        y = _mixed_spmx._ascend_mixed_product(
+            prepared.data, prepared.kernel_indices, prepared.kernel_indptr, x,
+            (prepared.n_cols, prepared.n_rows), ascend_out_dtype, ascend_acc_dtype,
+            transpose=not _spmv_csc_op_transposes(op_code),
+        )
+        ascend_mixed = y is not None
+        if y is None:
+            y = _ascend_spmv_csc_torch(prepared, x, op_code, ascend_out_dtype)
     else:
-        y = _run_spmv_csc_prepared_with_fallback(prepared, x, op_code)
+        if (_is_ascend_runtime() and prepared.data.dtype == torch.float32
+                and not _spmv_csc_op_transposes(op_code)):
+            from . import _ascend_mixed
+
+            ascend_fp32_rows = _ascend_mixed.can_run(
+                prepared.data, x, prepared.n_rows, torch.float32,
+                prepared.kernel_indices, prepared.kernel_indptr,
+            )
+            if ascend_fp32_rows:
+                _refresh_ascend_spmv_csc(prepared)
+                state = prepared.ascend_state
+                y = _ascend_mixed.coordinate(
+                    state["values"], state["spmv_rows"], state["spmv_cols"], x, prepared.n_rows,
+                    acc_dtype=torch.float32, result_dtype=torch.float32, sorted_rows=True,
+                    fast_spmv=True,
+                )
+            else:
+                y = _run_spmv_csc_prepared_with_fallback(prepared, x, op_code)
+        else:
+            y = _run_spmv_csc_prepared_with_fallback(prepared, x, op_code)
     if do_timing:
         _ACCEL.synchronize()
         compute_ms = (time.perf_counter() - t0) * 1000.0
@@ -1329,6 +1459,8 @@ def flagsparse_spmv_csc(
             "index_fallback_applied": prepared.index_fallback_applied,
             "index_fallback_reason": prepared.index_fallback_reason,
         }
+        if ascend_mixed or ascend_fp32_rows:
+            meta.update(execution_path="triton", implementation="ascend_mixed_rows", launch_backend="triton")
         if return_time:
             return y, op_total_ms, meta
         return y, meta

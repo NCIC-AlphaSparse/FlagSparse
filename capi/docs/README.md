@@ -67,8 +67,7 @@ profile 状态更新。
 ## 交付变体清单
 
 Python runner 与本目录的 `tools/write_summary.py` 都读取同一份顶层清单：
-`../conf/operators.yaml` 的 `delivery_variants` 字段。当前登记 20 个变体（gather / scatter 的 f16、f32、f64、c32、c64 各一，spmv / spmm 的 CSR 与 COO 各 f32、f64，
-sddmm_csr 的 f32、f64），两个 `summary.json` 的
+`../conf/operators.yaml` 的 `delivery_variants` 字段。当前登记 96 个变体，覆盖 15 个父算子。两个 `summary.json` 的
 `result` key 集合完全相同。未运行的变体保留 key 并标为 `NotFound`，不从其他 dtype 或
 算子借用结果。后续扩展时先向该清单加入一个带 `id`、`operator`、`format`、`dtype` 的条目，
 再接测试和 benchmark 生产端，并在 `../capi/conf/operators.yaml` 里把对应算子标成 `reporting: delivery`

@@ -30,8 +30,7 @@ every output position is computed from ranks.
    before it; a duplicate adds into the slot step 3 wrote.
 
 Each output slot has exactly one writer per step and step 4 runs after step 3,
-so nothing is atomic. Complex values go through ``view_as_real``. Ascend takes a
-torch_npu path that merges the already sorted CSR keys by binary-search ranks.
+so nothing is atomic. Complex values go through ``view_as_real``.
 """
 
 from ._common import *
@@ -42,6 +41,8 @@ import triton
 import triton.language as tl
 
 GEAM_VALUE_DTYPES = (torch.float32, torch.float64, torch.complex64, torch.complex128)
+_ASCEND_GRID_LIMIT = 65535
+_ASCEND_SCAN_BLOCK = 1024
 
 
 @triton.jit
@@ -320,7 +321,9 @@ def flagsparse_geam_csr(
     if return_time:
         _ACCEL.synchronize()
         t0 = time.perf_counter()
-    if _is_ascend_runtime():
+    ascend = _is_ascend_runtime()
+    if ascend and (dev.type != "npu" or dtype in (torch.float64, torch.complex128)
+                   or nnz_a + nnz_b > (_INDEX_LIMIT_INT32 // 2 if dtype.is_complex else _INDEX_LIMIT_INT32)):
         result = _torch_geam(
             a_data, a_indices, a_indptr.to(torch.int64), b_data, b_indices,
             b_indptr.to(torch.int64), shape, alpha, beta, ptr_dtype,
@@ -330,6 +333,7 @@ def flagsparse_geam_csr(
             a_data.contiguous(), a_indices.contiguous(), a_indptr.contiguous(),
             b_data.contiguous(), b_indices.contiguous(), b_indptr.contiguous(),
             n_rows, nnz_a, nnz_b, a_c, b_c, ptr_dtype, dtype, dev,
+            device_scan=ascend,
         )
     if return_time:
         _ACCEL.synchronize()
@@ -338,40 +342,75 @@ def flagsparse_geam_csr(
 
 
 def _geam_triton(a_data, a_ind, a_ptr, b_data, b_ind, b_ptr, n_rows, nnz_a, nnz_b,
-                 alpha, beta, ptr_dtype, dtype, dev):
-    a_len = a_ptr[1:] - a_ptr[:-1]
-    b_len = b_ptr[1:] - b_ptr[:-1]
+                 alpha, beta, ptr_dtype, dtype, dev, *, device_scan=False):
     if n_rows == 0:
         return (
             torch.empty(0, dtype=dtype, device=dev),
             torch.empty(0, dtype=torch.int32, device=dev),
             torch.zeros(1, dtype=ptr_dtype, device=dev),
         )
-    longest = torch.stack((a_len.max(), b_len.max())).to(torch.int64).cpu()
-    iters_a = int(longest[0]).bit_length()
-    iters_b = int(longest[1]).bit_length()
+    if device_scan:
+        iters_a = int(nnz_a).bit_length()
+        iters_b = int(nnz_b).bit_length()
+    else:
+        a_len = a_ptr[1:] - a_ptr[:-1]
+        b_len = b_ptr[1:] - b_ptr[:-1]
+        longest = torch.stack((a_len.max(), b_len.max())).to(torch.int64).cpu()
+        iters_a = int(longest[0]).bit_length()
+        iters_b = int(longest[1]).bit_length()
 
     lb_a = torch.empty(nnz_b, dtype=torch.int32, device=dev)
     dup = torch.empty(nnz_b, dtype=torch.int32, device=dev)
     rows_b, block_b = _row_tile(nnz_b, n_rows)
     if nnz_b:
-        _geam_probe_kernel[(_cdiv(n_rows, rows_b),)](
-            b_ind, b_ptr, a_ind, a_ptr, lb_a, dup, n_rows, iters_a,
-            ROWS=rows_b, BLOCK=block_b, num_warps=4,
-        )
-    dup_prefix = torch.zeros(nnz_b + 1, dtype=torch.int64, device=dev)
-    if nnz_b:
-        torch.cumsum(dup, 0, out=dup_prefix[1:])
-    b_ptr64 = b_ptr.to(torch.int64)
-    dup_rows = dup_prefix[b_ptr64[1:]] - dup_prefix[b_ptr64[:-1]]
-    c_len = a_len.to(torch.int64) + b_len.to(torch.int64) - dup_rows
-    c_ptr = torch.zeros(n_rows + 1, dtype=torch.int64, device=dev)
-    torch.cumsum(c_len, 0, out=c_ptr[1:])
+        probe_rows = _ASCEND_GRID_LIMIT * rows_b if device_scan else n_rows
+        for row_base in range(0, n_rows, probe_rows):
+            row_count = min(probe_rows, n_rows - row_base)
+            _geam_probe_kernel[(_cdiv(row_count, rows_b),)](
+                b_ind, b_ptr[row_base:], a_ind, a_ptr[row_base:], lb_a, dup,
+                row_count, iters_a, ROWS=rows_b, BLOCK=block_b, num_warps=4,
+            )
+    if device_scan:
+        dup_prefix = torch.empty(nnz_b + 1, dtype=torch.int32, device=dev)
+        _geam_exclusive_scan(dup, dup_prefix, nnz_b)
+        c_len = torch.empty(n_rows, dtype=torch.int32, device=dev)
+        c_ptr = torch.empty(n_rows + 1, dtype=ptr_dtype, device=dev)
+        for row_base in range(0, n_rows, _ASCEND_GRID_LIMIT * 256):
+            row_count = min(_ASCEND_GRID_LIMIT * 256, n_rows - row_base)
+            _geam_row_nnz_kernel[(_cdiv(row_count, 256),)](
+                a_ptr[row_base:], b_ptr[row_base:], dup_prefix, c_len[row_base:],
+                row_count, BLOCK=256, num_warps=4,
+            )
+        _geam_exclusive_scan(c_len, c_ptr, n_rows)
+    else:
+        dup_prefix = torch.zeros(nnz_b + 1, dtype=torch.int64, device=dev)
+        if nnz_b:
+            torch.cumsum(dup, 0, out=dup_prefix[1:])
+        b_ptr64 = b_ptr.to(torch.int64)
+        dup_rows = dup_prefix[b_ptr64[1:]] - dup_prefix[b_ptr64[:-1]]
+        c_len = a_len.to(torch.int64) + b_len.to(torch.int64) - dup_rows
+        c_ptr = torch.zeros(n_rows + 1, dtype=torch.int64, device=dev)
+        torch.cumsum(c_len, 0, out=c_ptr[1:])
     nnz_c = int(c_ptr[-1].item())
     c_ind = torch.empty(nnz_c, dtype=torch.int32, device=dev)
     c_data = torch.empty(nnz_c, dtype=dtype, device=dev)
 
     complex_ = dtype.is_complex
+    if device_scan:
+        view = (lambda t: torch.view_as_real(t.resolve_conj())) if complex_ else (lambda t: t)
+        a_values, b_values, c_values = view(a_data), view(b_data), view(c_data)
+        for from_a, nnz in ((True, nnz_a), (False, nnz_b)):
+            if nnz:
+                for row_base in range(0, n_rows, _ASCEND_GRID_LIMIT):
+                    row_count = min(_ASCEND_GRID_LIMIT, n_rows - row_base)
+                    _geam_ascend_place[(row_count,)](
+                        a_ind, a_ptr[row_base:], a_values, b_ind, b_ptr[row_base:], b_values,
+                        lb_a, dup, dup_prefix, c_ptr[row_base:], c_ind, c_values,
+                        alpha.real, alpha.imag, beta.real, beta.imag, iters_b,
+                        FROM_A=from_a, COMPLEX=complex_, BLOCK=128,
+                    )
+        return c_data, c_ind, c_ptr
+
     view = (lambda t: torch.view_as_real(t).reshape(-1)) if complex_ else (lambda t: t)
     if nnz_a:
         rows_a, block_a = _row_tile(nnz_a, n_rows)
@@ -419,15 +458,17 @@ def _geam_scan_sums_kernel(sums_ptr, n_blocks, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _geam_scan_add_kernel(out_ptr, sums_ptr, n, n_blocks, BLOCK: tl.constexpr):
+def _geam_scan_add_kernel(out_ptr, sums_ptr, n, n_blocks, BLOCK: tl.constexpr,
+                          WRITE_TOTAL: tl.constexpr):
     """Adds each block's offset; program 0 also writes the total at out[n]."""
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     base = tl.load(sums_ptr + pid)
     tl.store(out_ptr + offs, tl.load(out_ptr + offs, mask=mask, other=0) + base, mask=mask)
-    if pid == 0:
-        tl.store(out_ptr + n, tl.load(sums_ptr + n_blocks))
+    if WRITE_TOTAL:
+        if pid == 0:
+            tl.store(out_ptr + n, tl.load(sums_ptr + n_blocks))
 
 
 @triton.jit
@@ -442,3 +483,93 @@ def _geam_row_nnz_kernel(a_ptr, b_ptr, dup_prefix, c_len, n_rows, BLOCK: tl.cons
     d0 = tl.load(dup_prefix + b0, mask=mask, other=0)
     d1 = tl.load(dup_prefix + b1, mask=mask, other=0)
     tl.store(c_len + rows, (a1 - a0) + (b1 - b0) - (d1 - d0), mask=mask)
+
+
+@triton.jit
+def _geam_scan_empty_kernel(out_ptr):
+    tl.store(out_ptr, 0)
+
+
+@triton.jit
+def _geam_ascend_place(
+    a_ind, a_ptr, a_data, b_ind, b_ptr, b_data, lb_a, dup, prefix, c_ptr,
+    c_ind, c_data, alpha_re, alpha_im, beta_re, beta_im, iters_b,
+    FROM_A: tl.constexpr, COMPLEX: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    a_start = tl.load(a_ptr + row).to(tl.int32)
+    a_end = tl.load(a_ptr + row + 1).to(tl.int32)
+    b_start = tl.load(b_ptr + row).to(tl.int32)
+    b_end = tl.load(b_ptr + row + 1).to(tl.int32)
+    start = a_start if FROM_A else b_start
+    end = a_end if FROM_A else b_end
+    c_start = tl.load(c_ptr + row).to(tl.int32)
+    prefix_start = tl.load(prefix + b_start)
+    for base in range(start, end, BLOCK):
+        entry = base + tl.arange(0, BLOCK)
+        valid = entry < end
+        if FROM_A:
+            column = tl.load(a_ind + entry, valid, other=0)
+            low = tl.full((BLOCK,), 0, tl.int32) + b_start
+            high = tl.full((BLOCK,), 0, tl.int32) + b_end
+            match = _lower_bound(b_ind, low, high, column, valid, iters_b)
+            prefix_at = tl.load(prefix + match, valid, other=0)
+            position = c_start + entry - a_start + match - b_start - prefix_at + prefix_start
+            has_match = valid & (match < b_end)
+            matching_column = tl.load(b_ind + match, has_match, other=-1)
+            has_match &= column == matching_column
+        else:
+            column = tl.load(b_ind + entry, valid, other=0)
+            rank = tl.load(lb_a + entry, valid, other=0)
+            prefix_at = tl.load(prefix + entry, valid, other=0)
+            valid &= tl.load(dup + entry, valid, other=0) == 0
+            position = c_start + rank + entry - b_start - prefix_at + prefix_start
+            match = entry
+            has_match = valid
+        tl.store(c_ind + position, column, valid)
+        if COMPLEX:
+            left_re = tl.load(a_data + 2 * entry, valid, other=0.0) if FROM_A else 0.0
+            left_im = tl.load(a_data + 2 * entry + 1, valid, other=0.0) if FROM_A else 0.0
+            right_re = tl.load(b_data + 2 * match, has_match, other=0.0)
+            right_im = tl.load(b_data + 2 * match + 1, has_match, other=0.0)
+            real = left_re * alpha_re - left_im * alpha_im + right_re * beta_re - right_im * beta_im
+            imag = left_re * alpha_im + left_im * alpha_re + right_re * beta_im + right_im * beta_re
+            tl.store(c_data + 2 * position, real, valid)
+            tl.store(c_data + 2 * position + 1, imag, valid)
+        else:
+            left = tl.load(a_data + entry, valid, other=0.0) if FROM_A else 0.0
+            right = tl.load(b_data + match, has_match, other=0.0)
+            tl.store(c_data + position, left * alpha_re + right * beta_re, valid)
+
+
+def _geam_exclusive_scan(input_tensor, output_tensor, length):
+    if length == 0:
+        _geam_scan_empty_kernel[(1,)](output_tensor)
+        return
+    block = _ASCEND_SCAN_BLOCK
+    n_blocks = _cdiv(length, block)
+    block_sums = torch.empty(
+        n_blocks + 1, dtype=input_tensor.dtype, device=input_tensor.device
+    )
+    for base in range(0, n_blocks, _ASCEND_GRID_LIMIT):
+        count = min(_ASCEND_GRID_LIMIT, n_blocks - base)
+        start = base * block
+        _geam_scan_blocks_kernel[(count,)](
+            input_tensor[start:], output_tensor[start:], block_sums[base:],
+            length - start, BLOCK=block, num_warps=4,
+        )
+    if n_blocks <= block:
+        _geam_scan_sums_kernel[(1,)](
+            block_sums, n_blocks, BLOCK=triton.next_power_of_2(n_blocks), num_warps=4
+        )
+        offsets = block_sums
+    else:
+        offsets = torch.empty_like(block_sums)
+        _geam_exclusive_scan(block_sums[:n_blocks], offsets, n_blocks)
+    for base in range(0, n_blocks, _ASCEND_GRID_LIMIT):
+        count = min(_ASCEND_GRID_LIMIT, n_blocks - base)
+        start = base * block
+        _geam_scan_add_kernel[(count,)](
+            output_tensor[start:], offsets[base:], length - start, n_blocks - base,
+            BLOCK=block, WRITE_TOTAL=base == 0, num_warps=4,
+        )

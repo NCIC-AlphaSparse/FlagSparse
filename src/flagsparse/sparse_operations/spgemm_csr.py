@@ -234,6 +234,16 @@ def prepare_spgemm_csr(
     block_nnz=256,
     analyze_rows=True,
 ):
+    return _prepare_spgemm_csr(
+        a_data, a_indices, a_indptr, a_shape, b_data, b_indices, b_indptr, b_shape,
+        block_nnz, analyze_rows,
+    )
+
+
+def _prepare_spgemm_csr(
+    a_data, a_indices, a_indptr, a_shape, b_data, b_indices, b_indptr, b_shape,
+    block_nnz=256, analyze_rows=True, *, reusable=True,
+):
     if block_nnz <= 0:
         raise ValueError("block_nnz must be positive")
     if (_is_rocm_runtime() and not _TLE_AVAILABLE
@@ -332,7 +342,7 @@ def prepare_spgemm_csr(
     if ascend_plan is not None:
         from ._spgemm_ascend import prepare_symbolic
 
-        prepare_symbolic(prepared)
+        prepare_symbolic(prepared, reusable=reusable)
     return prepared
 
 
@@ -1448,12 +1458,12 @@ def _spgemm_compute(prepared):
     return _spgemm_esc_compute_safe(prepared)
 
 
-def _ascend_spgemm_compute(prepared):
+def _ascend_spgemm_compute(prepared, *, copy_structure=True):
     """Row-local SpGEMM, retaining bounded ESC for unsupported row widths."""
     if prepared.ascend_plan is not None:
         from ._spgemm_ascend import compute
 
-        return compute(prepared)
+        return compute(prepared, copy_structure=copy_structure)
     return _spgemm_esc_compute_safe(prepared)
 
 
@@ -1503,7 +1513,7 @@ def _run_spgemm_prepared(prepared, out=None, profile=False, measure_stage=False)
         _ACCEL.synchronize()
         t0 = time.perf_counter()
     c_data, c_indices, c_indptr = (
-        _ascend_spgemm_compute(prepared)
+        _ascend_spgemm_compute(prepared, copy_structure=out is None)
         if _is_ascend_runtime()
         else _spgemm_compute(prepared)
     )
@@ -1567,6 +1577,10 @@ def flagsparse_spgemm_csr(
             _ACCEL.synchronize()
             t_prepare0 = time.perf_counter()
         prepare = prepare_spgemm_csr
+        if _is_ascend_runtime():
+            from functools import partial
+
+            prepare = partial(_prepare_spgemm_csr, reusable=False)
         if (_backend_name() == "cuda" and torch.is_tensor(a_data)
                 and a_data.device.type == "cuda" and a_data.dtype == torch.float32
                 and torch.is_tensor(b_data) and b_data.device == a_data.device):

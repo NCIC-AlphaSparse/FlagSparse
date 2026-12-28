@@ -36,7 +36,7 @@ def test_capi_summary_reports_nobaseline_instead_of_skipped(tmp_path):
         _row("f16", "b", **no_vendor),
         _row("f32", "a", baseline_status="ok", baseline_ms=0.06, speedup=2.0),
         # Never ran: must stay Skipped, not be promoted to NoBaseline.
-        _row("f64", "a", status="skipped: no operand", accuracy="", median_ms=0),
+        _row("c32", "a", status="skipped: no operand", accuracy="", median_ms=0),
     ]
     (tmp_path / "gather_benchmark.json").write_text(
         json.dumps({"operator": "gather", "env": {"backend": "MUSA"}, "result": rows}),
@@ -65,7 +65,7 @@ def test_capi_summary_reports_nobaseline_instead_of_skipped(tmp_path):
     assert f16["data"]["fp16"]["result"] == "NoBaseline"
     assert f16["data"]["fp16"]["reason"] == ["muSPARSE: Gather dtype unsupported"]
     assert result["gather_f32_int"]["performance"]["status"] == "Passed"
-    assert result["gather_f64_int"]["performance"]["status"] == "Skipped"
+    assert result["gather_c32_int"]["performance"]["status"] == "Skipped"
 
 
 def _summarize(tmp_path, rows):
@@ -101,7 +101,7 @@ def test_a_failed_row_fails_the_variant_instead_of_dropping_out(tmp_path):
         _row("f16", "b", **no_vendor, **failed),
         _row("f32", "a", baseline_status="ok", baseline_ms=0.06, speedup=2.0),
         _row("f32", "b", baseline_status="ok", baseline_ms=0.06, **failed),
-        _row("f64", "a", baseline_status="ok", baseline_ms=0.06, speedup=1.5),
+        _row("c32", "a", baseline_status="ok", baseline_ms=0.06, speedup=1.5),
     ]
     result = _summarize(tmp_path, rows)
 
@@ -113,7 +113,7 @@ def test_a_failed_row_fails_the_variant_instead_of_dropping_out(tmp_path):
     # The speedup is still over the rows that passed, and says which did not.
     assert f32["data"]["fp32"]["speedup"] == 2.0
     assert f32["data"]["fp32"]["failed_rows"] == ["b"]
-    assert result["gather_f64_int"]["performance"]["status"] == "Passed"
+    assert result["gather_c32_int"]["performance"]["status"] == "Passed"
 
 
 def test_baseline_preparation_scope_survives_summary_projection(tmp_path):

@@ -2,10 +2,10 @@
 
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""One command for the 105-variant delivery run, on every backend.
+"""One command for the registered delivery variants, on every backend.
 
     setsid timeout -s KILL 43200 python3 -u run_flagsparse_delivery.py --gpus 0 \\
-        > delivery_105.log 2>&1 < /dev/null &
+        > delivery.log 2>&1 < /dev/null &
 
 The backend is detected the way the package itself detects it
 (flagsparse.sparse_operations._common._backend_name(); FLAGSPARSE_BACKEND, when
@@ -200,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--results-dir", default=None,
-        help="Default: results_<backend>_105_<YYYYMMDD_HHMM>, never an existing one.",
+        help="Default: results_<backend>_<variant_count>_<YYYYMMDD_HHMM>, never an existing one.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -215,7 +215,10 @@ def main(argv: list[str] | None = None) -> int:
             f"no delivery profile for backend {backend!r}; known: {', '.join(sorted(PROFILES))}"
         )
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
-    results_dir = args.results_dir or f"results_{backend}_105_{stamp}"
+    from tools.delivery_variants import load_delivery_variants
+
+    variant_count = len(load_delivery_variants())
+    results_dir = args.results_dir or f"results_{backend}_{variant_count}_{stamp}"
     if (ROOT / results_dir).exists():
         # A rerun into an existing directory re-projects the summary over stale
         # rows; a delivery run always starts in a fresh one.
@@ -230,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return 0
 
-    with tempfile.TemporaryDirectory(prefix=f"flagsparse-{backend}-105.") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix=f"flagsparse-{backend}-{variant_count}.") as tmp_dir:
         rc = subprocess.call(cmd, cwd=ROOT, env=build_env(profile, tmp_dir))
     table = subprocess.run(
         [sys.executable, "tools/delivery_table.py", results_dir, "--show-baseline"],

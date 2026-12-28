@@ -50,10 +50,10 @@ def _gather_accuracy_artifact(op_dir: Path) -> Path:
             "result": "passed",
             "reason": None,
         },
-        "tests/pytest/test_gather.py::test_gather[int32-double-512-128]": {
-            "params": {"index_dtype": "torch.int32", "dtype": "torch.float64"},
+        "tests/pytest/test_gather.py::test_gather[int32-complex64-512-128]": {
+            "params": {"index_dtype": "torch.int32", "dtype": "torch.complex64"},
             "result": "skipped",
-            "reason": "fp64 is not available on this device",
+            "reason": "complex64 is not available on this device",
         },
     }
     path = op_dir / "accuracy_result.json"
@@ -221,12 +221,11 @@ def test_runner_writes_flaggems_style_summary(tmp_path):
     # The benchmark's fp16 rows belong to a different variant.
     assert set(performance["data"]) == {"fp32"}
 
-    # The same artifact read through a different dtype: f64 was skipped, and the
-    # two complex variants have no cases at all, so they report NotFound rather
-    # than inheriting gather's operator-level PASS.
-    assert summary["result"]["gather_f64_int"]["accuracy"]["status"] == "Skipped"
-    assert summary["result"]["gather_c32_int"]["accuracy"]["status"] == "NotFound"
+    # The complex64 accuracy case was skipped and has no performance row.
+    assert summary["result"]["gather_c32_int"]["accuracy"]["status"] == "Skipped"
     assert summary["result"]["gather_c32_int"]["performance"]["status"] == "NotFound"
+    assert "gather_f64_int" not in summary["result"]
+    assert "gather_c64_int" not in summary["result"]
     unselected = next(v for v in variants if v["operator"] != "gather")
     assert summary["result"][unselected["id"]]["accuracy"]["status"] == "NotFound"
 
@@ -242,7 +241,7 @@ def test_runner_writes_flaggems_style_summary(tmp_path):
     }
     accuracy_totals = compat_summary["totals"]["by_phase"]["accuracy"]
     assert accuracy_totals["Passed"] == 2  # gather_f16_int, gather_f32_int
-    assert accuracy_totals["Skipped"] == 1  # gather_f64_int
+    assert accuracy_totals["Skipped"] == 1  # gather_c32_int
     assert accuracy_totals["NOT_CONFIGURED"] == len(variants) - 3
     performance_totals = compat_summary["totals"]["by_phase"]["performance"]
     assert performance_totals["SKIP"] == 2  # the fp16 and fp32 benchmark rows
