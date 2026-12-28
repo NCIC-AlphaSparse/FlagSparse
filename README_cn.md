@@ -483,6 +483,8 @@ python tests/test_spsm.py <目录/> --csv-coo spsm_coo.csv --rhs 1024
 
 ## 性能测试
 
+各硬件平台的算子性能数据见仓库根目录的[`FlagSparse-performance.md`](./FlagSparse-performance.md)（英文）。
+
 - `benchmark/performance_utils.py` 提供 pytest 风格性能测试基类，统一默认指标（`latency_base`、`latency`、`speedup`）、median 统计、warmup/iteration 配置、CUDA 同步、CSV 记录和两级平均加速比规则。
 - `benchmark/attri_util.py` 和 `benchmark/core_shapes.yaml` 集中维护默认形状和特殊形状。
 - `benchmark/summary_for_plot.py` 用于解析记录文件并输出两级平均加速比统计。
