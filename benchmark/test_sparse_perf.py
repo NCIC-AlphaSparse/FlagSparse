@@ -52,6 +52,8 @@ MUSA_CORE_CAPI_VARIANTS = {
     "spmm_csc": "spmm_csc_f32_int_non_non_row",
     "spgemm_csr": "spgemm_csr_f32_int_non_non",
     "gemvi": "gemvi_f32_int_non",
+    "spsv_csr": "spsv_csr_f32_int_non",
+    "spsv_coo": "spsv_coo_f32_int_non",
     "geam_csr": "geam_csr_f32_int",
 }
 _MUSA_CORE_CAPI_SUMMARY = None
@@ -74,6 +76,8 @@ CORE_ARGS = {
     "axpby": _VECTOR_CASE,
     "spvv": _VECTOR_CASE,
     "gemvi": ["--cases", "512:512:128", "--variants", "float32:non"],
+    "spsv_csr": list(DELIVERY_BENCHMARK_ARGS["spsv_csr"]),
+    "spsv_coo": list(DELIVERY_BENCHMARK_ARGS["spsv_coo"]),
     "geam_csr": [],
     "spmv_csr": _FP32_NON,
     "spmv_coo": _FP32_NON,
@@ -129,12 +133,11 @@ def _core_command(op, backend, tmp_path):
     """Use each backend's measured route and a small matrix or synthetic case."""
     template = PERFORMANCE_COMMANDS[op]
     generic = _uses_generic_benchmark_script(op)
-    if (
+    if not generic and (
         backend in PROBE_ONLY_BACKENDS
         or (backend == "xpu" and op not in XPU_BASELINE_OPS)
         or (
             backend == "ascend"
-            and not generic
             and op not in ASCEND_PYTORCH_PERFORMANCE_OPS
         )
     ):
@@ -333,7 +336,7 @@ def test_core_performance(op, tmp_path, record_benchmark, monkeypatch, request):
         benchmark_input = Path(os.environ["FLAGSPARSE_OPTEST_BENCHMARK_INPUT"])
         extra_args = (
             list(DELIVERY_BENCHMARK_ARGS.get(op, ()))
-            if _uses_generic_benchmark_script(op)
+            if _uses_generic_benchmark_script(op, delivery_only=True)
             else []
         )
         if backend == "iluvatar":
@@ -359,6 +362,7 @@ def test_core_performance(op, tmp_path, record_benchmark, monkeypatch, request):
         iters=20,
         extra_args=extra_args,
         timeout=timeout,
+        delivery_only=bool(DELIVERY_DIR),
     )
     if DELIVERY_DIR:
         (Path(DELIVERY_DIR) / f"{op}.json").write_text(

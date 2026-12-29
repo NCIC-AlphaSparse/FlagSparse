@@ -73,7 +73,7 @@ def test_core_benchmark_covers_only_delivery_parents(monkeypatch):
     variants = load_delivery_variants()
     parents = list(dict.fromkeys(variant["operator"] for variant in variants))
     manifest = PROJECT_ROOT / "conf/operators.yaml"
-    assert len(variants) == 96 and len(parents) == 15
+    assert len(variants) == 108 and len(parents) == 17
     monkeypatch.setattr(benchmark, "DELIVERY_DIR", None)
     cases = benchmark._benchmark_cases()
     assert [case.values[0] for case in cases] == parents
@@ -83,7 +83,7 @@ def test_core_benchmark_covers_only_delivery_parents(monkeypatch):
     assert {item["id"] for item in runner.load_operator_catalog(manifest)} == set(
         parents
     )
-    manual = {"spmm_bell", "alpha_spmm_alg1", "spsv_csr"}
+    manual = {"spmm_bell", "alpha_spmm_alg1", "spsv_sell"}
     catalog = {
         item["id"]
         for item in runner.load_operator_catalog(manifest, include_manual=True)
@@ -247,3 +247,43 @@ def test_spgemm_matrix_worker_cli_is_registered():
     assert '"--_matrix-worker"' in source
     assert "if args._matrix_worker:" in source
     assert "_run_matrix_worker(args)" in source
+
+
+@pytest.mark.parametrize(
+    "backend", ["cuda", "rocm", "metax", "mthreads", "ascend", "iluvatar", "xpu", "gcu"]
+)
+def test_batch4_delivery_routes(monkeypatch, backend):
+    import run_flagsparse_pytest as runner
+
+    monkeypatch.setenv("FLAGSPARSE_BACKEND", backend)
+    for op in ("spsv_csr", "spsv_coo"):
+        assert runner._uses_generic_benchmark_script(op, delivery_only=True)
+        assert runner.DELIVERY_BENCHMARK_ARGS[op] == (
+            "--value-dtypes",
+            "float32",
+            "--index-dtypes",
+            "int32",
+            "--ops",
+            "non",
+        )
+    for op in ("spmv_csc", "spmv_csr", "spmm_coo", "spmm_csr", "spmm_csc", "sddmm_csr"):
+        if backend == "ascend":
+            assert "--q4-variants" in runner.ASCEND_PERFORMANCE_COMMANDS[op]
+        else:
+            assert runner._uses_generic_benchmark_script(op, delivery_only=True)
+        if backend in ("xpu", "gcu"):
+            assert not runner._uses_generic_benchmark_script(op)
+
+
+def test_spsv_delivery_records_both_latencies():
+    import run_flagsparse_pytest as runner
+
+    row = {
+        "value_dtype": "float32",
+        "FlagSparse_ms": "2.5",
+        "CuPy/cuSPARSE_ms": "5",
+        "FlagSparse_vs_CuPy/cuSPARSE_speedup": "2",
+    }
+    data = runner._flaggems_perf_data([row])
+    detail = next(iter(data["float32"]["details"].values()))
+    assert (detail["gems"], detail["base"], detail["speedup"]) == (2.5, 5, 2)

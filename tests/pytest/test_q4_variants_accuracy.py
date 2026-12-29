@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The 45 q4 variants plus the 40 batch-3 variants (docs/NEW_OPERATORS_BATCH3.md)
-of conf/operators.yaml's ``delivery_variants``, one case each.
+"""Test 45 Q4, 40 Batch 3 and 10 Batch 4 delivery variants against CPU goldens.
+The two Batch 4 solves use the dedicated CSR and COO SpSV accuracy suites.
 
 Every case runs the public operator on the accelerator and compares it with a CPU
 float64 / complex128 golden (integer outputs exactly). Case ids are the variant
@@ -240,13 +240,16 @@ def spmm_coo(dtype, op_a="non", layout="row", out_dtype=None, op_b="non"):
     return build
 
 
-def spmm_csc(dtype, op_a="non", out_dtype=None):
+def spmm_csc(dtype, op_a="non", out_dtype=None, layout="row"):
     def build(_unused, shape, gen):
         m, k, n = shape
         A = _sparse(m, k, dtype, gen) if op_a == "non" else _sparse(k, m, dtype, gen)
         B = _rand((k, n), dtype, gen)
         kw = {"out_dtype": out_dtype} if out_dtype is not None else {}
-        C = fs.flagsparse_spmm_csc(*_csc(A), *_dev(B), tuple(A.shape), op=op_a, **kw)
+        (B_d,) = _dev(B)
+        if layout == "col":
+            B_d = B_d.t().contiguous().t()
+        C = fs.flagsparse_spmm_csc(*_csc(A), B_d, tuple(A.shape), op=op_a, **kw)
         return C, _op(_wide(A), op_a) @ _wide(B), out_dtype or dtype
     return build
 
@@ -362,6 +365,17 @@ i8, i32 = torch.int8, torch.int32
 
 # (variant, marker, builder, value dtype passed to generic builders)
 VARIANTS = [
+    # Batch 4
+    ("spmv_csc_i8f32_int_non", "spmv_csc", spmv_csc(i8, out_dtype=f32), None),
+    ("spmv_csr_f16_int_trans", "spmv_csr", spmv_csr(f16, op="trans"), None),
+    ("spmm_coo_i8f32_int_non_non_row", "spmm_coo", spmm_coo(i8, out_dtype=f32), None),
+    ("spmm_csr_i8i32_int_non_trans_row", "spmm_csr", spmm_csr(i8, op_b="trans", out_dtype=i32), None),
+    ("spmm_csr_f16f32_int_non_trans_row", "spmm_csr", spmm_csr(f16, op_b="trans", out_dtype=f32), None),
+    ("spmm_csc_f32_int_non_non_col", "spmm_csc", spmm_csc(f32, layout="col"), None),
+    ("spmm_csr_c32_int_non_non_col", "spmm_csr", spmm_csr(c32, layout="col"), None),
+    ("spmm_coo_c32_int_conj_non_row", "spmm_coo", spmm_coo(c32, op_a="conj"), None),
+    ("spmm_csr_f32_int_trans_trans_row", "spmm_csr", spmm_csr(f32, op_a="trans", op_b="trans"), None),
+    ("sddmm_csr_c32_int_trans_non_row", "sddmm_csr", sddmm("trans", "non", "row", dtype=c32), None),
     ("scatter_i8_int", "scatter", scatter, i8),
     ("axpby_f16_int", "axpby", axpby, f16),
     ("spmv_sell_f32_int_non", "spmv_sell", spmv_sell(f32, f32), None),

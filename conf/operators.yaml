@@ -266,6 +266,38 @@ ops:
     stages:
       - beta: "1.0"
 
+  - id: spsv_csr
+    description: |
+      Solves sparse triangular systems represented in CSR format.
+    for:
+      - flagsparse_spsv_csr
+    labels:
+      - flagsparse
+      - sparse
+      - csr
+      - triton
+      - public-api
+    kind:
+      - SparseSolver
+    stages:
+      - beta: "1.0"
+
+  - id: spsv_coo
+    description: |
+      Solves sparse triangular systems represented in COO format.
+    for:
+      - flagsparse_spsv_coo
+    labels:
+      - flagsparse
+      - sparse
+      - coo
+      - triton
+      - public-api
+    kind:
+      - SparseSolver
+    stages:
+      - beta: "1.0"
+
 # Metadata for APIs outside the delivery registry, retained for explicit local tests.
 # FlagOS optest selects operators from the active 'ops' list above.
 manual_ops:
@@ -420,38 +452,6 @@ manual_ops:
     stages:
       - beta: "1.0"
 
-  - id: spsv_csr
-    description: |
-      Solves sparse triangular systems represented in CSR format.
-    for:
-      - flagsparse_spsv_csr
-    labels:
-      - flagsparse
-      - sparse
-      - csr
-      - triton
-      - public-api
-    kind:
-      - SparseSolver
-    stages:
-      - beta: "1.0"
-
-  - id: spsv_coo
-    description: |
-      Solves sparse triangular systems represented in COO format.
-    for:
-      - flagsparse_spsv_coo
-    labels:
-      - flagsparse
-      - sparse
-      - coo
-      - triton
-      - public-api
-    kind:
-      - SparseSolver
-    stages:
-      - beta: "1.0"
-
   - id: spsv_sell
     description: |
       Solves sparse triangular systems represented in cuSPARSE-compatible
@@ -571,8 +571,9 @@ manual_ops:
 # Delivery-report registrations. Python and C API summary writers both consume
 # this field. Add a record here before wiring a new reportable variant.
 #
-# One registry, 96 variants: 11 of the original 20 (fork/list.xlsx, 2026-09-21),
-# 45 from docs/NEW_OPERATORS_CUSPARSE_12_5.md and 40 from docs/NEW_OPERATORS_BATCH3.md.
+# One registry, 108 variants: 11 of the original 20 (fork/list.xlsx, 2026-09-21),
+# 45 from docs/NEW_OPERATORS_CUSPARSE_12_5.md, 40 from docs/NEW_OPERATORS_BATCH3.md,
+# and 12 from Batch 4 (including lower, non-unit FP32 CSR and COO SpSV).
 # Nine f64/c64 variants were removed from delivery on 2026-12-23.
 # There is no separate `q4_variants:` list -- a variant's pytest cases, Python
 # benchmark rows and C API benchmark rows are all found by its `id`
@@ -690,6 +691,19 @@ delivery_variants:
   - {id: geam_csr_f32_int, operator: geam_csr, format: csr, dtype: f32, capi: true}
   - {id: geam_csr_c32_int, operator: geam_csr, format: csr, dtype: c32, capi: true}
   - {id: spgemm_csr_c32_int_non_non, operator: spgemm_csr, format: csr, dtype: c32, capi: true}
+  # Batch 4
+  - {id: spmv_csc_i8f32_int_non, operator: spmv_csc, format: csc, dtype: i8f32, capi: true}
+  - {id: spmv_csr_f16_int_trans, operator: spmv_csr, format: csr, dtype: f16, capi: true}
+  - {id: spmm_coo_i8f32_int_non_non_row, operator: spmm_coo, format: coo, dtype: i8f32, capi: true}
+  - {id: spmm_csr_i8i32_int_non_trans_row, operator: spmm_csr, format: csr, dtype: i8i32, capi: true}
+  - {id: spmm_csr_f16f32_int_non_trans_row, operator: spmm_csr, format: csr, dtype: f16f32, capi: true}
+  - {id: spmm_csc_f32_int_non_non_col, operator: spmm_csc, format: csc, dtype: f32, capi: true}
+  - {id: spmm_csr_c32_int_non_non_col, operator: spmm_csr, format: csr, dtype: c32, capi: true}
+  - {id: spmm_coo_c32_int_conj_non_row, operator: spmm_coo, format: coo, dtype: c32, capi: true}
+  - {id: spmm_csr_f32_int_trans_trans_row, operator: spmm_csr, format: csr, dtype: f32, capi: true}
+  - {id: sddmm_csr_c32_int_trans_non_row, operator: sddmm_csr, format: csr, dtype: c32, capi: true}
+  - {id: spsv_csr_f32_int_non, operator: spsv_csr, format: csr, dtype: f32, capi: true}
+  - {id: spsv_coo_f32_int_non, operator: spsv_coo, format: coo, dtype: f32, capi: true}
 
 # The matrices a delivery run measures. `--delivery-only` keeps only these <name>.mtx
 # files from the --benchmark-input directory (run_flagsparse_pytest.py, and the C API

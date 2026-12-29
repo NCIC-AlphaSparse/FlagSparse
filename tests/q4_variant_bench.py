@@ -83,8 +83,7 @@ class Variant:
 f16, bf16, f32, c32 = torch.float16, torch.bfloat16, torch.float32, torch.complex64
 i8, i32 = torch.int8, torch.int32
 
-# Each list keeps the q4 variants first, then the batch-3 ones
-# (docs/NEW_OPERATORS_BATCH3.md, first tier) in that document's order.
+# Keep the existing order within each parent and append new batches at the end.
 
 VARIANTS = {
     "spmv_csr": [
@@ -101,6 +100,7 @@ VARIANTS = {
         Variant("spmv_csr_f16f32_int_trans", "spmv", "csr", f16, f32, op_a="trans"),
         Variant("spmv_csr_f32c32_int_trans", "spmv", "csr", f32, c32, op_a="trans", x=c32),
         Variant("spmv_csr_i8i32_int_trans", "spmv", "csr", i8, i32, op_a="trans"),
+        Variant("spmv_csr_f16_int_trans", "spmv", "csr", f16, f16, op_a="trans"),
     ],
     "spmv_coo": [
         Variant("spmv_coo_f16f32_int_non", "spmv", "coo", f16, f32),
@@ -121,6 +121,7 @@ VARIANTS = {
         Variant("spmv_csc_c32_int_conj", "spmv", "csc", c32, c32, op_a="conj"),
         Variant("spmv_csc_f16f32_int_non", "spmv", "csc", f16, f32),
         Variant("spmv_csc_i8i32_int_non", "spmv", "csc", i8, i32),
+        Variant("spmv_csc_i8f32_int_non", "spmv", "csc", i8, f32),
     ],
     "spmm_csr": [
         Variant("spmm_csr_f16f32_int_non_non_row", "spmm", "csr", f16, f32),
@@ -137,6 +138,10 @@ VARIANTS = {
         Variant("spmm_csr_i8i32_int_non_non_col", "spmm", "csr", i8, i32, layout="col"),
         Variant("spmm_csr_c32_int_conj_non_row", "spmm", "csr", c32, c32, op_a="conj"),
         Variant("spmm_csr_f16f32_int_trans_non_row", "spmm", "csr", f16, f32, op_a="trans"),
+        Variant("spmm_csr_i8i32_int_non_trans_row", "spmm", "csr", i8, i32, op_b="trans"),
+        Variant("spmm_csr_f16f32_int_non_trans_row", "spmm", "csr", f16, f32, op_b="trans"),
+        Variant("spmm_csr_c32_int_non_non_col", "spmm", "csr", c32, c32, layout="col"),
+        Variant("spmm_csr_f32_int_trans_trans_row", "spmm", "csr", f32, f32, op_a="trans", op_b="trans"),
     ],
     # Tagged here so the row carries a cuSPARSE Blocked-ELL baseline: the script's own
     # CuPy baseline has no Blocked-ELL SpMM, so its rows have no speedup on CUDA.
@@ -151,6 +156,8 @@ VARIANTS = {
         Variant("spmm_coo_f32_int_non_non_col", "spmm", "coo", f32, f32, layout="col"),
         Variant("spmm_coo_f32_int_trans_non_row", "spmm", "coo", f32, f32, op_a="trans"),
         Variant("spmm_coo_f32_int_non_trans_row", "spmm", "coo", f32, f32, op_b="trans"),
+        Variant("spmm_coo_i8f32_int_non_non_row", "spmm", "coo", i8, f32),
+        Variant("spmm_coo_c32_int_conj_non_row", "spmm", "coo", c32, c32, op_a="conj"),
     ],
     "spmm_csc": [
         Variant("spmm_csc_f16_int_non_non_row", "spmm", "csc", f16, f16),
@@ -158,6 +165,7 @@ VARIANTS = {
         Variant("spmm_csc_c32_int_non_non_row", "spmm", "csc", c32, c32),
         Variant("spmm_csc_f32_int_trans_non_row", "spmm", "csc", f32, f32, op_a="trans"),
         Variant("spmm_csc_f16f32_int_non_non_row", "spmm", "csc", f16, f32),
+        Variant("spmm_csc_f32_int_non_non_col", "spmm", "csc", f32, f32, layout="col"),
     ],
     "sddmm_csr": [
         Variant("sddmm_csr_f32_int_non_non_col", "sddmm", "csr", f32, f32, layout="col"),
@@ -169,6 +177,7 @@ VARIANTS = {
         Variant("sddmm_csr_c32_int_non_trans_row", "sddmm", "csr", c32, c32, op_b="trans"),
         Variant("sddmm_csr_f16_int_non_trans_row", "sddmm", "csr", f16, f16, op_b="trans"),
         Variant("sddmm_csr_f16f32_int_non_non_row", "sddmm", "csr", f16, f32),
+        Variant("sddmm_csr_c32_int_trans_non_row", "sddmm", "csr", c32, c32, op_a="trans"),
     ],
     # Sparse results: C = A @ B (A @ A when square, A @ A^T otherwise, as
     # tests/test_spgemm.py's input_mode=auto) and C = A + B (B = A^T when square,

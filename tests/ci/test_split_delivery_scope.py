@@ -2,14 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The C API half of a split delivery run only launches what is delivered.
 
-run_flagsparse_split_delivery.py used to call `ctest -R benchmark`, which launches
-every benchmark family -- and on MUSA a SpSV case can take the whole GPU context
-down, costing every later case its result. It now selects the families that own
-a delivery variant: the manifest's own `reporting: delivery` operators plus every
-operator the 65-variant registry (conf/operators.yaml) names, which brought
-spgemm back (spgemm_csr_f32_int_non_non) and added axpby and spvv. spsm and spsv
-are still never launched. Coverage is still checked in the manifest's own
-delivery scope, which did not grow.
+The registry determines which benchmark families run and which exact variants
+they measure. Batch 4 adds FP32 CSR/COO SpSV. SpSM stays excluded. The C API
+manifest's own default reporting scope is unchanged.
 """
 
 import importlib.util
@@ -39,9 +34,10 @@ DELIVERY_FAMILIES = [
     "spgemm",
     "spmm",
     "spmv",
+    "spsv",
     "spvv",
 ]
-NOT_DELIVERED_FAMILIES = ["spsm", "spsv"]
+NOT_DELIVERED_FAMILIES = ["spsm"]
 # check_manifest.py's `--scope delivery`: the manifest's own `reporting:
 # delivery` entries, which the 65-variant registry did not change.
 MANIFEST_DELIVERY_FAMILIES = ["gather", "scatter", "sddmm", "spmm", "spmv"]
@@ -189,7 +185,7 @@ def test_the_default_scope_still_reports_the_families_that_were_not_run(tmp_path
     _bench_dir(tmp_path, with_retained_rows=True)
     out = _check(tmp_path, "all")
     assert "NOT MEASURED" in out
-    assert "spsv_csr" in out
+    assert "spsm_csr" in out
 
 
 def test_the_delivery_scope_still_flags_a_delivery_variant_with_no_row(tmp_path):

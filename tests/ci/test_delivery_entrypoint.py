@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DOC_BACKENDS = ("cuda", "rocm", "metax", "mthreads", "iluvatar", "ascend")
+DOC_BACKENDS = ("cuda", "rocm", "metax", "mthreads", "iluvatar", "ascend", "xpu", "gcu")
 
 
 def _load(name, path):

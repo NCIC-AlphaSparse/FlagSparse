@@ -35,10 +35,8 @@ registry's, on both sides: the pytest half runs the registry's parent operators
 (--delivery-only), and the C API half runs only the benchmark binaries that own a
 delivery variant (capi/tools/gen_variants.py's benchmark_families), restricted by
 FLAGSPARSE_BENCH_VARIANTS to the entries tagged with a delivery variant id, each
-measured once in the configuration its id names. An operator that is not
-delivered (spsv, spsm) is therefore never launched -- on MUSA a SpSV benchmark can
-take the whole GPU context down with it, which would cost every later case its
-result. A delivery variant this C API does not implement still gets a row, saying
+measured once in the configuration its id names. SpSV runs only its two FP32
+non-transposed variants. SpSM remains excluded. A delivery variant this C API does not implement still gets a row, saying
 not_supported, instead of being silently absent.
 
 Run from the repository root:

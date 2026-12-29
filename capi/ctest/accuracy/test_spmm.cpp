@@ -1128,15 +1128,16 @@ TEST_F(SpMMAccuracy, CooRejectsUnsortedRows) {
 // op(A) = A^T and A^H for a complex64 CSR A, with non-zero imaginary parts so
 // the conjugate is actually exercised (the benchmark's complex operands are
 // real-valued). Runs on the CSR of A^T built in preprocess.
-TEST_F(SpMMAccuracy, CsrComplex64TransposeAndConjugateTranspose) {
+TEST_F(SpMMAccuracy, Complex64TransposeAndConjugateTranspose) {
     using C = std::complex<float>;
     using cd = std::complex<double>;
     const int64_t m = 53, k = 41, n = 6;
-    std::vector<int32_t> ptr{0}, cols;
+    std::vector<int32_t> ptr{0}, cols, rows;
     std::vector<C> vals;
     for (int64_t r = 0; r < m; ++r) {
         for (int64_t c = 0; c < k; ++c) {
             if ((r * 13 + c * 7) % 5 == 0) {
+                rows.push_back(static_cast<int32_t>(r));
                 cols.push_back(static_cast<int32_t>(c));
                 vals.emplace_back(0.25f * static_cast<float>((r + c) % 7) - 0.5f,
                                   0.125f * static_cast<float>((2 * r + c) % 5) - 0.25f);
@@ -1148,7 +1149,11 @@ TEST_F(SpMMAccuracy, CsrComplex64TransposeAndConjugateTranspose) {
     for (std::size_t i = 0; i < B.size(); ++i) {
         B[i] = C(0.5f - 0.125f * static_cast<float>(i % 9), 0.25f * static_cast<float>(i % 4));
     }
-    for (auto op : {FLAGSPARSE_OPERATION_TRANSPOSE, FLAGSPARSE_OPERATION_CONJUGATE_TRANSPOSE}) {
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool coo = mode == 2;
+        const auto op = mode == 0 ? FLAGSPARSE_OPERATION_TRANSPOSE
+                                  : FLAGSPARSE_OPERATION_CONJUGATE_TRANSPOSE;
+        SCOPED_TRACE(coo ? "COO adjoint" : "CSR transpose/adjoint");
         std::vector<cd> ref(static_cast<std::size_t>(k * n), cd(0));
         for (int64_t r = 0; r < m; ++r) {
             for (int32_t p = ptr[r]; p < ptr[r + 1]; ++p) {
@@ -1160,16 +1165,19 @@ TEST_F(SpMMAccuracy, CsrComplex64TransposeAndConjugateTranspose) {
                 }
             }
         }
-        DeviceBuffer d_ptr = DeviceBuffer::from(ptr), d_cols = DeviceBuffer::from(cols),
+        DeviceBuffer d_ptr = DeviceBuffer::from(coo ? rows : ptr), d_cols = DeviceBuffer::from(cols),
                      d_vals = DeviceBuffer::from(vals), d_B = DeviceBuffer::from(B);
         DeviceBuffer d_C(static_cast<std::size_t>(k * n) * sizeof(C));
         flagsparseSpMatDescr_t matA = nullptr;
         flagsparseDnMatDescr_t matB = nullptr, matC = nullptr;
-        ASSERT_EQ(flagsparseCreateCsr(&matA, m, k, static_cast<int64_t>(cols.size()), d_ptr.get(),
-                                      d_cols.get(), d_vals.get(), FLAGSPARSE_INDEX_32I,
-                                      FLAGSPARSE_INDEX_32I, FLAGSPARSE_INDEX_BASE_ZERO,
-                                      FLAGSPARSE_C_32F),
-                  FLAGSPARSE_STATUS_SUCCESS);
+        const auto nnz = static_cast<int64_t>(cols.size());
+        const auto status = coo
+            ? flagsparseCreateCoo(&matA, m, k, nnz, d_ptr.get(), d_cols.get(), d_vals.get(),
+                                  FLAGSPARSE_INDEX_32I, FLAGSPARSE_INDEX_BASE_ZERO, FLAGSPARSE_C_32F)
+            : flagsparseCreateCsr(&matA, m, k, nnz, d_ptr.get(), d_cols.get(), d_vals.get(),
+                                  FLAGSPARSE_INDEX_32I, FLAGSPARSE_INDEX_32I,
+                                  FLAGSPARSE_INDEX_BASE_ZERO, FLAGSPARSE_C_32F);
+        ASSERT_EQ(status, FLAGSPARSE_STATUS_SUCCESS);
         flagsparseCreateDnMat(&matB, m, n, n, d_B.get(), FLAGSPARSE_C_32F, FLAGSPARSE_ORDER_ROW);
         flagsparseCreateDnMat(&matC, k, n, n, d_C.get(), FLAGSPARSE_C_32F, FLAGSPARSE_ORDER_ROW);
         const C alpha(1.0f, 0.0f), beta(0.0f, 0.0f);

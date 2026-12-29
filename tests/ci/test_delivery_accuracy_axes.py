@@ -120,7 +120,7 @@ def test_delivery_spsv_accuracy_is_limited_to_int32_non_non_unit_at_run_time():
     for op in ("spsv_csr", "spsv_coo"):
         assert runner._delivery_accuracy_pytest_args(op, True) == [
             "-k",
-            "non_trans and int32 and not unit",
+            "non_trans_supported_combos and int32 and float32",
         ]
         assert runner._delivery_accuracy_pytest_args(op, False) == []
     # The other operators are not narrowed at run time.
@@ -128,22 +128,22 @@ def test_delivery_spsv_accuracy_is_limited_to_int32_non_non_unit_at_run_time():
         assert runner._delivery_accuracy_pytest_args(op, True) == []
 
 
-def test_the_spsv_filter_keeps_lower_and_upper_non_and_drops_unit_and_transpose():
+def test_the_spsv_filter_keeps_lower_non_and_drops_unit_and_transpose():
     """`-k` is a substring match, so check it against the real test names.
 
     A keyword that no longer matches after a rename would select zero tests, and a
-    keyword that is too long silently drops the upper-triangular NON tests.
+    short keyword can silently include upper-triangular NON tests.
     """
     import re
     from pathlib import Path
 
-    keep_keyword, drop_keyword = "non_trans", "unit"
+    keep_keyword, drop_keyword = runner.SPSV_DELIVERY_FILTER.split()[0], "unit"
     for path in SPSV_ACCURACY_FILES:
         source = (Path(runner.__file__).parent / path).read_text(encoding="utf-8")
         names = re.findall(r"^def (test_\w+)\(", source, re.M)
         kept = [n for n in names if keep_keyword in n and drop_keyword not in n]
         assert any("upper" not in n for n in kept), f"{path}: no lower NON test kept"
-        assert any("upper" in n for n in kept), f"{path}: upper NON tests are dropped"
+        assert not any("upper" in n for n in kept), f"{path}: upper NON tests kept"
         unit = [n for n in names if drop_keyword in n]
         assert unit and not set(unit) & set(kept), f"{path}: unit tests not excluded"
         transposed = [n for n in names if "trans_supported" in n and "non_" not in n]
@@ -171,7 +171,9 @@ def test_run_accuracy_puts_the_filter_before_user_pytest_args(monkeypatch, tmp_p
 
     runner.run_accuracy(**common, delivery_only=True)
     cmd = seen["cmd"]
-    assert cmd[cmd.index("-k") + 1] == "non_trans and int32 and not unit"
+    assert (
+        cmd[cmd.index("-k") + 1] == "non_trans_supported_combos and int32 and float32"
+    )
     assert cmd.index("-k") < cmd.index("--user-flag")
 
     runner.run_accuracy(**common, delivery_only=False)

@@ -12,6 +12,8 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Unit-diagonal cases are outside delivery and can hang on C550.
+SPSV_DELIVERY_FILTER = "non_trans_supported_combos and int32 and float32"
 DEFAULT_MANIFEST = ROOT / "conf" / "operators.yaml"
 REQUIRED_KEYS = frozenset({"id", "operator", "format", "dtype"})
 

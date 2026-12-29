@@ -540,13 +540,25 @@ def test_optest_accuracy_keeps_user_filter_and_iluvatar_profile(
         getoption=lambda option: "normal" if option == "--mode" else False,
     )
     accuracy_config.pytest_configure(config)
-    if backend == "iluvatar" and delivery:
+    if delivery:
         from _pytest.mark.expression import Expression
 
         selection = Expression.compile(config.option.keyword)
         assert selection.evaluate(lambda name: name in "requested_case-float32")
         assert selection.evaluate(lambda name: name in "requested_case-test_q4_variant")
-        assert not selection.evaluate(lambda name: name in "requested_case-float64")
+        assert selection.evaluate(lambda name: name in "requested_case-float64") == (
+            backend != "iluvatar"
+        )
+        for fmt in ("csr", "coo"):
+            case = f"requested_case-test_spsv_{fmt}_non_trans_supported_combos-int32-float32"
+            assert selection.evaluate(lambda name: name in case)
+            for other in ("int64", "float64", "upper", "unit"):
+                invalid = (
+                    case.replace("int32", other)
+                    if other == "int64"
+                    else case.replace("float32", other)
+                )
+                assert not selection.evaluate(lambda name: name in invalid)
         assert not selection.evaluate(lambda name: name in "float32")
     else:
         assert config.option.keyword == "requested_case"

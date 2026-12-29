@@ -208,7 +208,7 @@ operators:
     index_types: [int]
     ops: [non, trans, conj_trans]
     # A @ x scattered through mixed_spmx.py's CSR-of-A^T kernel (2026-11-02).
-    mixed_dtypes: [f16f32, i8i32]
+    mixed_dtypes: [f16f32, i8i32, i8f32]
     kernel_module: flagsparse_codegen/spmv_csc.py
     kernel_name: [_spmv_csc_non_real_kernel, _spmv_csc_non_complex_kernel,
                   _spmv_csc_trans_real_kernel, _spmv_csc_trans_complex_kernel]
@@ -357,10 +357,10 @@ operators:
     python_impl: [flagsparse_spmm_coo]
     formats: [coo]
     dtypes: [f32, f64, c64, c128, f16]
-    mixed_dtypes: [i8i32, f16f32]
+    mixed_dtypes: [i8i32, f16f32, i8f32]
     index_types: [int]
-    # f32 A^T through the CSR view of its row offsets (2026-11-02); opB non and trans both work
-    ops: [non, trans]
+    # Row offsets expose a CSR view for FP32 transpose and complex64 adjoint.
+    ops: [non, trans, conj_trans]
     orders: [row, col]
     algorithms: [FLAGSPARSE_SPMM_ALG_DEFAULT, FLAGSPARSE_SPMM_COO_ALG1,
                  FLAGSPARSE_SPMM_COO_ALG2]
@@ -372,8 +372,9 @@ operators:
     reporting: delivery
     delivery_dtypes: [f32]   # f64 and complex remain implemented
     notes: >
-      The rowrun route only. Unlike CSR this one needs scratch:
-      flagsparseSpMM_bufferSize reports rows + 1 int32 for a row-offsets array,
+      The non-transposed rowrun route needs scratch. Complex64 adjoints
+      also reserve the transpose topology and permuted values after the offsets.
+      flagsparseSpMM_bufferSize includes rows + 1 int32 for a row-offsets array,
       built by _preprocess (or by the first solve) and rejected there if the COO
       is not sorted by row, which cuSPARSE requires too. The kernel runs it with
       SEG_IS_ROW=True so a row with no nonzeros still gets a program and picks up

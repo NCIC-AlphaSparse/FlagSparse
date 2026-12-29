@@ -46,9 +46,6 @@ TEST(SpsvBenchmark, CsrOverCorpus) {
     report_corpus_failures(g_report, "csr");
 
     const Scalars sc;
-    // SpSV is not in the delivery list, so its variants are `retained`: still
-    // measured and stored (each row carries its `reporting` tag), just kept out
-    // of the default report. Filtering on "delivery" here would sweep nothing.
     const auto declared = variants_of("spsv");
 
     for (const auto& entry : corpus()) {
@@ -78,6 +75,7 @@ TEST(SpsvBenchmark, CsrOverCorpus) {
                .tag("corpus", corpus_tag()).tag("reporting", v->reporting).tag("fill", "lower").tag("diag", "non_unit")
                .num("rows", static_cast<double>(L.rows))
                .num("nnz", static_cast<double>(L.nnz));
+            if (v->variant_id) row.tag("variant", v->variant_id);
             trace("spsv", entry.name, v->dtype, L);
 
             flagsparseSpMatDescr_t matA = nullptr;

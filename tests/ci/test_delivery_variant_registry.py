@@ -10,9 +10,9 @@ from tools.delivery_variants import load_delivery_variants
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# `delivery_variants:` in conf/operators.yaml holds 96 variants: 11 of the original
+# `delivery_variants:` in conf/operators.yaml holds 108 variants: 11 of the original
 # 20 delivered to the C API, 45 from docs/NEW_OPERATORS_CUSPARSE_12_5.md, and the
-# 40 of docs/NEW_OPERATORS_BATCH3.md (2026-11-02). There is no separate "q4" list
+# 40 of docs/NEW_OPERATORS_BATCH3.md plus 12 in Batch 4. There is no separate "q4" list
 # any more -- a variant's pytest
 # cases and benchmark rows are found by its `id`
 # (tests/pytest/test_q4_variants_accuracy.py, the `variant` CSV column).
@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # was benchmarked the same way. Pinned so a regression -- a manifest entry
 # narrowed, an op dropped -- fails here by name.
 CAPI_FALSE_IDS = []
-CAPI_TRUE_COUNT = 96
+CAPI_TRUE_COUNT = 108
 
 # The C API manifest names dtypes by the width of the whole value (c64 = complex of
 # two fp32); the registry names the component (c32 = complex64).
@@ -117,10 +117,10 @@ def _capi_derived_true(variant: dict, capi_ops: dict) -> tuple[bool, str]:
     return True, "ok"
 
 
-def test_delivery_registry_has_96_unique_variants():
+def test_delivery_registry_has_108_unique_variants():
     variants = load_delivery_variants(ROOT / "conf" / "operators.yaml")
     ids = [variant["id"] for variant in variants]
-    assert len(ids) == 96 and len(set(ids)) == 96
+    assert len(ids) == 108 and len(set(ids)) == 108
     removed = {
         "gather_c64_int",
         "gather_f64_int",

@@ -44,13 +44,16 @@ def pytest_configure(config):
     global QUICK_MODE
     QUICK_MODE = config.getoption("--quick") or config.getoption("--mode") == "quick"
     config._flagsparse_accuracy_results = {}
-    if (
-        os.environ.get("FLAGSPARSE_OPTEST_DELIVERY_DIR")
-        and os.environ.get("FLAGSPARSE_BACKEND") == "iluvatar"
-    ):
-        from run_flagsparse_delivery import PROFILES
+    if os.environ.get("FLAGSPARSE_OPTEST_DELIVERY_DIR"):
+        # Optest launches pytest directly, bypassing the wrapper's -k filter.
+        if os.environ.get("FLAGSPARSE_BACKEND") == "iluvatar":
+            from run_flagsparse_delivery import PROFILES
 
-        selection = shlex.split(PROFILES["iluvatar"].pytest_args)[1]
+            selection = shlex.split(PROFILES["iluvatar"].pytest_args)[1]
+        else:
+            from tools.delivery_variants import SPSV_DELIVERY_FILTER
+
+            selection = f"not (spsv_csr or spsv_coo) or ({SPSV_DELIVERY_FILTER})"
         previous = config.option.keyword
         config.option.keyword = (
             f"({previous}) and ({selection})" if previous else selection

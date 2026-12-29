@@ -25,7 +25,7 @@ in docs/debug/ comes from PROFILES below instead of the command line:
 DCU, MetaX and Iluvatar used to pass an explicit --ops list instead of
 --delivery-only, which skips the delivery narrowing: spmv_csr then averaged all
 seven algorithms into the delivery number (docs/debug/DCU.md). Every backend now
-takes --delivery-only, which selects the same 15 parent operators.
+takes --delivery-only, which selects the same 17 parent operators.
 
 Machine setup stays outside the command: source the vendor toolkit (Ascend's
 set_env.sh, MUSA_HOME for the C API build). Cards are --gpus (physical ids,
@@ -46,6 +46,8 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from tools.delivery_variants import SPSV_DELIVERY_FILTER, load_delivery_variants
 
 ROOT = Path(__file__).resolve().parent
 
@@ -76,6 +78,8 @@ class Profile:
 PROFILES: dict[str, Profile] = {
     "cuda": Profile(),
     "rocm": Profile(),
+    "xpu": Profile(env={"FLAGSPARSE_BACKEND": "xpu", "FLAGTREE_BACKEND": "xpu", "TRITON_BACKEND": "xpu"}),
+    "gcu": Profile(env={"FLAGSPARSE_BACKEND": "gcu"}),
     "metax": Profile(
         h800_reference=True,
         # SDDMM's four K values are not narrowed, so one phase runs long.
@@ -93,9 +97,10 @@ PROFILES: dict[str, Profile] = {
         # fp64 H2D silently returns zeros on BI-V150: keep fp64/complex128 cases
         # out, but every q4 variant case in (they are checked on the CPU).
         pytest_args=(
-            '-k "test_q4_variant or (((float or half or f16 or f32) and not '
+            f'-k "(not spsv or ({SPSV_DELIVERY_FILTER})) and ('
+            'test_q4_variant or (((float or half or f16 or f32) and not '
             "(double or float64 or bfloat16 or complex64 or complex128)) or "
-            '(complex64 and (gather or scatter)))"'
+            '(complex64 and (gather or scatter))))"'
         ),
         op_benchmark_args=(
             "gather=--value-dtypes float16,float32,complex64",
@@ -215,8 +220,6 @@ def main(argv: list[str] | None = None) -> int:
             f"no delivery profile for backend {backend!r}; known: {', '.join(sorted(PROFILES))}"
         )
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
-    from tools.delivery_variants import load_delivery_variants
-
     variant_count = len(load_delivery_variants())
     results_dir = args.results_dir or f"results_{backend}_{variant_count}_{stamp}"
     if (ROOT / results_dir).exists():

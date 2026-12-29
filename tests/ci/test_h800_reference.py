@@ -451,10 +451,26 @@ def test_every_delivery_operator_has_a_usable_library_time_column(bundled):
         assert usable, f"{op}: no row carries a vendor-library time ({fields})"
 
 
-def test_the_bundled_variants_cover_the_current_delivery_variants(bundled):
+BATCH4_IDS = {
+    "spmv_csc_i8f32_int_non",
+    "spmv_csr_f16_int_trans",
+    "spmm_coo_i8f32_int_non_non_row",
+    "spmm_csr_i8i32_int_non_trans_row",
+    "spmm_csr_f16f32_int_non_trans_row",
+    "spmm_csc_f32_int_non_non_col",
+    "spmm_csr_c32_int_non_non_col",
+    "spmm_coo_c32_int_conj_non_row",
+    "spmm_csr_f32_int_trans_trans_row",
+    "sddmm_csr_c32_int_trans_non_row",
+    "spsv_csr_f32_int_non",
+    "spsv_coo_f32_int_non",
+}
+
+
+def test_only_batch4_lacks_h800_measurements(bundled):
     """The historical H800 run also retains the nine former delivery variants."""
     delivery_ids = {v["id"] for v in load_delivery_variants()}
-    assert delivery_ids <= set(bundled["variants"])
+    assert delivery_ids - set(bundled["variants"]) == BATCH4_IDS
 
 
 # The bundle is the 2026-10-14 H800 run of the first 65 registry variants
@@ -467,13 +483,17 @@ H800_RUN_VARIANT_COUNT = 105
 
 
 def test_the_bundled_variants_are_the_registry_as_run_on_h800(bundled):
-    delivery_ids = [v["id"] for v in load_delivery_variants()]
+    delivery_ids = [
+        v["id"] for v in load_delivery_variants() if v["id"] not in BATCH4_IDS
+    ]
     assert len(bundled["variants"]) == H800_RUN_VARIANT_COUNT
     assert set(delivery_ids) <= set(bundled["variants"])
 
 
 def test_the_supplement_adds_only_the_variants_after_the_base_run(bundled):
-    delivery_ids = [v["id"] for v in load_delivery_variants()]
+    delivery_ids = [
+        v["id"] for v in load_delivery_variants() if v["id"] not in BATCH4_IDS
+    ]
     supplement = bundled["reference"]["supplement"]
     # Order follows the H800 run's summary, not the registry; only membership matters.
     # summary_only: measured in the base run before they joined the registry, so the

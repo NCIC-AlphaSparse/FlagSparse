@@ -47,6 +47,7 @@ from pathlib import Path
 
 from tools import baseline_bound as _baseline_bound
 from tools.delivery_variants import (
+    SPSV_DELIVERY_FILTER,
     cleanup_delivery_matrices,
     load_delivery_variants,
     select_delivery_matrices,
@@ -127,6 +128,7 @@ STATUS_TO_FLAGGEMS = {
 # The dtype list covers the classic, untagged delivery rows. Mixed, complex
 # matrix and other added variants use the scripts' tagged q4 benchmarks.
 # Double-precision variants removed from delivery remain available in normal sweeps.
+_SPSV_ARGS = ("--value-dtypes", "float32", "--index-dtypes", "int32", "--ops", "non")
 DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
     "gather": (
         "--index-dtypes",
@@ -137,6 +139,8 @@ DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
     "scatter": (
         "--index-dtypes", "int32", "--value-dtypes", "float16,float32,complex64,int8"
     ),
+    "spmv_csc": ("--dtypes", "float32", "--index-dtypes", "int32", "--ops", "non"),
+    "spmm_csc": ("--dtypes", "float32", "--index-dtypes", "int32", "--ops", "non"),
     "spmv_csr": (
         "--index-dtype",
         "int32",
@@ -165,32 +169,16 @@ DELIVERY_BENCHMARK_ARGS: dict[str, tuple[str, ...]] = {
     "sddmm_csr": ("--dtype", "float32"),
     # SpGEMM's FP32 child also appends the registered complex64 variant.
     "spgemm_csr": ("--dtypes", "float32"),
+    "spsv_csr": _SPSV_ARGS,
+    "spsv_coo": _SPSV_ARGS,
+
 }
-# SpSV is not a delivery parent any more (the delivery list dropped it on
-# 2026-09-21), so `--delivery-only` no longer selects spsv_csr/spsv_coo and this
-# narrowing only applies when they are selected explicitly, e.g. `--ops spsv_csr
-# --delivery-only` to re-check the int32 / NON / non-unit contract it used to have.
-#
-# That contract: the shared pytest files also exercise transpose/conjugate and
-# unit-diagonal APIs -- valuable full-suite coverage, but not int32 NON non-unit.
-# They have to be left out of the run itself, not only out of the recorded result:
-# on a C550 the unit-diagonal cases reach the known CW defect (illegal access /
-# hang), so a run that merely filtered afterwards would still execute them.
-#
-# pytest `-k` matches substrings of the test name and its parameter ids. "non_trans"
-# keeps the lower and the upper NON tests (`..._non_trans_supported_combos`,
-# `..._non_trans_upper_supported_combos`; a longer keyword such as
-# "non_trans_supported_combos" would silently drop the upper ones), and "not unit"
-# drops every unit-diagonal test (`..._non_trans_unit_supported_combos`,
-# `..._unit_transpose_family_...`). It goes in front of --pytest-args, so an
-# explicit `-k` from the user still wins.
-_DELIVERY_SPSV_PYTEST_FILTER = "non_trans and int32 and not unit"
 
 
 def _delivery_accuracy_pytest_args(op: str, delivery_only: bool) -> list[str]:
     """Extra pytest arguments that narrow an accuracy run to the delivery contract."""
     if delivery_only and op in {"spsv_csr", "spsv_coo"}:
-        return ["-k", _DELIVERY_SPSV_PYTEST_FILTER]
+        return ["-k", SPSV_DELIVERY_FILTER]
     return []
 
 
@@ -782,6 +770,7 @@ ASCEND_PROBE_OPS: tuple[str, ...] = (
 ASCEND_Q4_VARIANTS: dict[str, tuple[str, ...]] = {
     # Keep the measured rollout explicit; expand only after real-NPU validation.
     "spmv_csr": (
+        "spmv_csr_f16_int_trans",
         "spmv_csr_f16_int_non",
         "spmv_csr_f16f32_int_non",
         "spmv_csr_f32c32_int_non",
@@ -808,6 +797,10 @@ ASCEND_Q4_VARIANTS: dict[str, tuple[str, ...]] = {
         "spmv_coo_f16_int_trans",
     ),
     "spmm_csr": (
+        "spmm_csr_f32_int_trans_trans_row",
+        "spmm_csr_c32_int_non_non_col",
+        "spmm_csr_f16f32_int_non_trans_row",
+        "spmm_csr_i8i32_int_non_trans_row",
         "spmm_csr_f16f32_int_non_non_row",
         "spmm_csr_f16_int_non_non_row",
         "spmm_csr_f32_int_non_non_col",
@@ -824,6 +817,8 @@ ASCEND_Q4_VARIANTS: dict[str, tuple[str, ...]] = {
         "spmm_csr_f16f32_int_trans_non_row",
     ),
     "spmm_coo": (
+        "spmm_coo_c32_int_conj_non_row",
+        "spmm_coo_i8f32_int_non_non_row",
         "spmm_coo_c32_int_non_non_row",
         "spmm_coo_f16_int_non_non_row",
         "spmm_coo_i8i32_int_non_non_row",
@@ -833,6 +828,7 @@ ASCEND_Q4_VARIANTS: dict[str, tuple[str, ...]] = {
         "spmm_coo_f32_int_non_trans_row",
     ),
     "sddmm_csr": (
+        "sddmm_csr_c32_int_trans_non_row",
         "sddmm_csr_f32_int_non_non_col",
         "sddmm_csr_f32_int_non_trans_row",
         "sddmm_csr_f32_int_trans_non_row",
@@ -844,6 +840,7 @@ ASCEND_Q4_VARIANTS: dict[str, tuple[str, ...]] = {
         "sddmm_csr_f16f32_int_non_non_row",
     ),
     "spmv_csc": (
+        "spmv_csc_i8f32_int_non",
         "spmv_csc_f32_int_non",
         "spmv_csc_c32_int_non",
         "spmv_csc_f16_int_non",
@@ -853,6 +850,7 @@ ASCEND_Q4_VARIANTS: dict[str, tuple[str, ...]] = {
         "spmv_csc_i8i32_int_non",
     ),
     "spmm_csc": (
+        "spmm_csc_f32_int_non_non_col",
         "spmm_csc_f32_int_non_non_row",
         "spmm_csc_c32_int_non_non_row",
         "spmm_csc_f16_int_non_non_row",
@@ -976,7 +974,7 @@ ASCEND_PERFORMANCE_COMMANDS: dict[str, tuple[str, ...]] = {
     # ASCEND_Q4_VARIANTS does not narrow them.
     **{
         op: PERFORMANCE_COMMANDS[op]
-        for op in ("axpby", "spvv", "spmv_sell", "spgemm_csr", "gemvi", "geam_csr")
+        for op in ("axpby", "spvv", "spmv_sell", "spgemm_csr", "gemvi", "geam_csr", "spsv_csr", "spsv_coo")
     },
 }
 
@@ -2854,7 +2852,7 @@ def _flaggems_perf_data(rows: list[dict[str, str]]) -> dict[str, object]:
         speedup_key, base_key, latency_key = _performance_schema(row)
         speedup = _to_float(_row_value(row, speedup_key))
         base = _to_float(_row_value(row, base_key))
-        latency = _to_float(row.get(latency_key)) if latency_key else None
+        latency = _to_float(_row_value(row, latency_key))
 
         dtype_entry = grouped.setdefault(
             dtype, {"result": "OK", "details": {}, "speedup": 0}
@@ -3312,6 +3310,16 @@ def _apply_scaled_baseline(
     return new_rows, info
 
 
+# The XPU baseline and GCU probe only cover default axes. Delivery needs
+# the per-operator scripts to execute the registered dtype/layout variants.
+def _needs_matrix_script(backend: str, op: str, delivery_only: bool) -> bool:
+    if backend not in ("xpu", "gcu"):
+        return False
+    return op in {"spsv_csr", "spsv_coo"} or (
+        delivery_only and op in {"spmv_csr", "spmv_csc", "spmm_csr", "spmm_coo", "spmm_csc", "sddmm_csr"}
+    )
+
+
 def run_performance(
     *,
     project_root: Path,
@@ -3324,9 +3332,12 @@ def run_performance(
     iters: int,
     extra_args: list[str],
     timeout: int,
+    delivery_only: bool = False,
 ) -> dict[str, object]:
     backend = os.environ.get("FLAGSPARSE_BACKEND", "").strip().lower()
-    if backend == "ascend":
+    if _needs_matrix_script(backend, op, delivery_only):
+        template = PERFORMANCE_COMMANDS[op]
+    elif backend == "ascend":
         # Every operator has an Ascend entry now, so a missing one is a real gap
         # in the table rather than an operator that quietly gets skipped.
         template = ASCEND_PERFORMANCE_COMMANDS.get(op)
@@ -3752,6 +3763,7 @@ def run_one_op(
                 iters=benchmark_iters,
                 extra_args=[*extra_benchmark_args, *op_benchmark_args.get(op, [])],
                 timeout=timeout,
+                delivery_only=delivery_only,
             )
             write_phase_result(op_dir, "performance", result["performance"])
     return result
@@ -4047,7 +4059,7 @@ def _delivery_accuracy_phase(
     return projected
 
 
-def _uses_generic_benchmark_script(op: str) -> bool:
+def _uses_generic_benchmark_script(op: str, *, delivery_only: bool = False) -> bool:
     """Whether run_performance will launch the op's own tests/test_*.py script.
 
     DELIVERY_BENCHMARK_ARGS are flags of those scripts. XPU, the probe backends
@@ -4061,7 +4073,7 @@ def _uses_generic_benchmark_script(op: str) -> bool:
     if backend == "ascend":
         template = ASCEND_PERFORMANCE_COMMANDS.get(op)
         return bool(template) and template[0] == config.performance_cmd[0]
-    return not backend or backend in GENERIC_BENCHMARK_BACKENDS
+    return not backend or backend in GENERIC_BENCHMARK_BACKENDS or _needs_matrix_script(backend, op, delivery_only)
 
 
 def _is_delivery_performance_row(row: dict[str, str]) -> bool:
@@ -5473,7 +5485,7 @@ def main(
         for op in ops:
             defaults = (
                 DELIVERY_BENCHMARK_ARGS.get(op, ())
-                if _uses_generic_benchmark_script(op)
+                if _uses_generic_benchmark_script(op, delivery_only=True)
                 else ()
             )
             op_benchmark_args[op] = [

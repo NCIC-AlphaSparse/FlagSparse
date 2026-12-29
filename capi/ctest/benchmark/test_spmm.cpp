@@ -188,8 +188,9 @@ TEST(SpmmBenchmark, CsrOverCorpus) {
                 const std::string vid = v->variant_id ? v->variant_id : "";
                 const bool row_layout = vid.find("_row") != std::string::npos;
                 const bool conj_a = vid.find("_int_conj_non_") != std::string::npos;
-                const bool trans_a = conj_a || vid.find("_int_trans_non_") != std::string::npos;
-                const bool trans_b = vid.find("_int_non_trans_") != std::string::npos;
+                const bool trans_a = conj_a || vid.find("_int_trans_") != std::string::npos;
+                const bool trans_b = vid.find("_int_non_trans_") != std::string::npos ||
+                                     vid.find("_int_trans_trans_") != std::string::npos;
                 const flagsparseOperation_t op_a = !trans_a ? FLAGSPARSE_OPERATION_NON_TRANSPOSE
                     : (conj_a ? FLAGSPARSE_OPERATION_CONJUGATE_TRANSPOSE
                               : FLAGSPARSE_OPERATION_TRANSPOSE);
