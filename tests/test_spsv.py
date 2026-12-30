@@ -300,6 +300,8 @@ def _spsv_csv_fieldnames():
             "error",
         ]
     )
+    if fs_spsv_impl._is_ascend_runtime():
+        fields.append("pytorch_formulation")
     return fields
 
 
@@ -460,13 +462,15 @@ def _scipy_reference(data, indices, indptr, shape, b, *, lower, op_mode):
     return reference_utils.as_torch(solved, ref_dtype, b.device).to(b.dtype)
 
 
-def _benchmark_pytorch_reference(data, indices, indptr, shape, b, *, lower, op_mode):
+def _benchmark_pytorch_reference(
+    data, indices, indptr, shape, b, *, lower, op_mode, csv_format=None
+):
     """(reference, pytorch_ms, backend, reason), reference per backend policy.
 
     On non-CUDA/ROCm the value comes from SciPy while the timing keeps coming
     from torch.sparse.spsolve. Where that solve is simply unavailable -- as it is
-    on several of these stacks -- this is the difference between having a
-    correctness check and having none.
+    on several of these stacks -- SciPy still checks correctness. Ascend CSV
+    benchmarks can also time an independent PyTorch level solve.
     """
     x_ref, ms, pt_backend, reason = _benchmark_torch_reference(
         data, indices, indptr, shape, b, lower=lower, op_mode=op_mode
@@ -479,6 +483,36 @@ def _benchmark_pytorch_reference(data, indices, indptr, shape, b, *, lower, op_m
         )
     except Exception as exc:
         return x_ref, ms, pt_backend, f"SciPy reference unavailable ({exc})"
+    if (
+        csv_format
+        and ms is None
+        and lower
+        and op_mode == "NON"
+        and fs_spsv_impl._is_ascend_runtime()
+        and b.device.type == "npu"
+        and data.dtype == b.dtype == torch.float32
+        and indices.dtype == indptr.dtype == torch.int32
+    ):
+        try:
+            import ascend_spsv_baseline as composed
+
+            triangle = _extract_triangular_csr(data, indices, indptr, shape, lower=True)
+            warmup, iters = _spsv_benchmark_schedule(
+                triangle[0].numel(), op_mode, data.dtype, fmt=csv_format
+            )
+            result, _, _, _, _, elapsed = _benchmark_flagsparse_spsv_full_rounds(
+                lambda: None,
+                lambda: composed.analyze(*triangle),
+                lambda plan: composed.solve(plan, b),
+                warmup=warmup,
+                iters=iters,
+            )
+            atol, rtol = _tol_for_dtype(data.dtype)
+            if not torch.allclose(result, scipy_ref, atol=atol, rtol=rtol):
+                raise ValueError("PyTorch-NPU level solve failed SciPy validation")
+            return scipy_ref, elapsed, "PyTorch-NPU composed (level scheduling)", None
+        except Exception as exc:
+            reason = f"PyTorch-NPU level solve unavailable ({exc}); {reason}"
     return scipy_ref, ms, pt_backend, reason
 
 
@@ -1660,6 +1694,7 @@ def _finalize_csv_row(
         b,
         lower=lower,
         op_mode=op_mode,
+        csv_format="COO",
     )
     if x_ref is not None:
         x_cmp = x
@@ -1735,6 +1770,7 @@ def _finalize_csv_row(
         backend_error_key: err_vendor,
         f"{vendor_backend}_reason": vendor_reason,
         "pytorch_reason": pt_skip_reason,
+        "pytorch_formulation": _pt_backend,
         "error": None,
         "_err_res": err_res,
     }
@@ -1838,6 +1874,7 @@ def _finalize_csv_row_csr_full(
         b,
         lower=lower,
         op_mode=op_mode,
+        csv_format="CSR",
     )
     if x_ref is not None:
         x_cmp = x
@@ -1909,6 +1946,7 @@ def _finalize_csv_row_csr_full(
         backend_error_key: err_vendor,
         f"{vendor_backend}_reason": vendor_reason,
         "pytorch_reason": pt_skip_reason,
+        "pytorch_formulation": _pt_backend,
         "error": None,
         "_err_res": err_res,
     }

@@ -1,4 +1,63 @@
-# 昇腾 910B：65 变体剩余工作（实机上做）
+# 昇腾 910B 交付验证
+
+## 2027 Q1 新增 12 项复现
+
+从当前 108 项交付清单中选出 12 项，覆盖 8 个父算子。先按
+[昇腾环境说明](../ASCEND.md) 和 [optest 环境准备](OPTEST_CORE_VALIDATION.md#2-准备环境)
+安装依赖。在仓库根目录运行，按本机安装路径和分配到的物理卡号调整环境。
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export FLAGSPARSE_BACKEND=ascend FLAGOS_GPU_VENDOR=ascend FLAGSPARSE_ASCEND_VENDOR=torch
+GPU_ID=6
+OUT=$(mktemp -d "$PWD/pytest_results_ascend_q1_XXXXXXXX")
+cat > "$OUT/variants.txt" <<'EOF'
+spmv_csc_i8f32_int_non
+spmv_csr_f16_int_trans
+spmm_coo_i8f32_int_non_non_row
+spmm_csr_i8i32_int_non_trans_row
+spmm_csr_f16f32_int_non_trans_row
+spmm_csc_f32_int_non_non_col
+spmm_csr_c32_int_non_non_col
+spmm_coo_c32_int_conj_non_row
+spmm_csr_f32_int_trans_trans_row
+sddmm_csr_c32_int_trans_non_row
+spsv_csr_f32_int_non
+spsv_coo_f32_int_non
+EOF
+echo "$OUT"
+python -m tools.run_optest --delivery --gpus "$GPU_ID" \
+  --op-list-file "$OUT/variants.txt" --benchmark-input tests/data \
+  --timeout 3600 --dump-output --output-dir "$OUT/results"
+```
+
+完整回归时去掉 `--op-list-file "$OUT/variants.txt"`，另选输出目录。若只测两项
+SpSV，可将该参数替换为 `--ops spsv_csr_f32_int_non,spsv_coo_f32_int_non`。
+
+### 核对结果
+
+先确认命令退出码为 0，日志没有 `Incomplete delivery results`，再检查
+`$OUT/results/summary.json` 中的 `accuracy_counts` 和 `performance_counts`。
+定向测试预期均为 12 项通过。进入各父算子的 `performance_result.json`，
+按变体 ID 和矩阵核对有效计时。父算子可能另外生成同一系列的其他变体记录。
+
+| 变体 | 910B4 参考基线 | 有效记录 |
+|---|---|---:|
+| 2 项 SpMV、7 项 SpMM | CANN | 90 |
+| 1 项 SDDMM | PyTorch-NPU 组合实现 | 10 |
+| CSR 和 COO SpSV | PyTorch-NPU 分层求解 | 18 |
+
+- 两项新增 SpMV 优先使用 CANN。检查 `cann_status`、`cann_ms` 和 `speedup_vs_cann`。若 CANN 不可用，记录 `cann_reason` 和实际使用的基线。
+- SpSV 仅测 FP32、int32 索引、下三角、非单位对角、非转置。非方阵 `GL7d14` 跳过，每项有 9 个有效矩阵。
+  若原生 PyTorch 稀疏求解没有计时，组合基线在 CPU 上分析行依赖，在 NPU 上按层求解，并用 SciPy 校验。
+  此时 `pytorch_formulation` 应为 `PyTorch-NPU composed (level scheduling)`。
+  双方每轮计时均包含一次分析和一次求解，不能据此推算纯求解加速比。
+- 2026-12-29 的 910B4 参考结果来自三轮测试。首轮两项 SpSV 缺少基线，后续分别复测了 SpSV 和 SpMV。
+  汇总 118 条有效记录，先在每个变体内对 `latency_base / latency` 求算术平均，再对 12 项等权平均，得到 6.19×。
+  该数值仅供对照，复测时请保存本轮实际结果。
+
+## 历史记录：65 变体剩余工作
 
 2026-11-13 SpGEMM 继续优化：结构 prepare、32 位内部映射、无原子分段数值归约；
 ASIC 跨精度下溢模式已单独调查，验证与复测见

@@ -667,13 +667,26 @@ def _spmv(v, mat, gen, warmup, iters, row):
     post_error = _error(last, ref)
     row["max_error"] = max(row["max_error"], post_error) if np.isfinite(post_error) else float("inf")
 
+    baseline = (
+        cann_baseline
+        if _is_ascend_runtime() and v.name in ("spmv_csc_i8f32_int_non", "spmv_csr_f16_int_trans")
+        else cusparse_baseline
+    )
+    if baseline is cann_baseline:
+        cann_baseline.mark_row(row)
+
     def build_vendor():
         y = torch.empty(y_len, dtype=v.out, device=mat.dev)
-        plan = cusparse_baseline.prepare_spmv(v.fmt, mat.arrays(v.fmt, vals), mat.shape, x, y, v.op_a, _compute_dtype(v))
+        plan = baseline.prepare_spmv(v.fmt, mat.arrays(v.fmt, vals), mat.shape, x, y, v.op_a, _compute_dtype(v))
         return plan, lambda: _error(y, ref)
 
-    plan, _ = _vendor(row, build_vendor)
-    _time_vendor(row, plan, warmup, iters)
+    plan, _ = _vendor(row, build_vendor, baseline)
+    try:
+        _time_vendor(row, plan, warmup, iters)
+    except Exception as exc:
+        if baseline is not cann_baseline:
+            raise
+        row.update(cann_status="FAIL", cann_reason=f"{type(exc).__name__}: {exc}")
 
     def build_torch():
         c = _compute_dtype(v) if v.value in (torch.int8, torch.float16, torch.bfloat16) else (v.x or v.value)

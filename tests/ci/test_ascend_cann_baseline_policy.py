@@ -195,14 +195,28 @@ def test_default_sell_and_spmm_delivery_paths_use_the_native_adapter():
     assert 'cann_operands=("coo", (coo_data, coo_row, coo_col), b)' in primary
 
 
-@pytest.mark.parametrize("fmt", ["coo", "csr", "csc", "bell"])
+@pytest.mark.parametrize(
+    "operation,fmt,name,use_cann",
+    [
+        ("_spmm", "coo", None, True),
+        ("_spmm", "csr", None, True),
+        ("_spmm", "csc", None, True),
+        ("_spmm", "bell", None, False),
+        ("_spmv", "csc", "spmv_csc_i8f32_int_non", True),
+        ("_spmv", "csr", "spmv_csr_f16_int_trans", True),
+        ("_spmv", "csc", "spmv_csc_f32_int_non", False),
+        ("_spmv", "csr", "spmv_csr_f16_int_non", False),
+    ],
+)
 @pytest.mark.parametrize("ascend", [False, True])
-def test_spmm_native_selection_is_ascend_and_format_specific(fmt, ascend):
+def test_native_selection_is_ascend_and_variant_specific(
+    operation, fmt, name, use_cann, ascend
+):
     tree = ast.parse((ROOT / "tests/q4_variant_bench.py").read_text())
     function = next(
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_spmm"
+        if isinstance(node, ast.FunctionDef) and node.name == operation
     )
     assignment = next(
         node
@@ -215,16 +229,16 @@ def test_spmm_native_selection_is_ascend_and_format_specific(fmt, ascend):
     )
     native, other = object(), object()
     namespace = dict(
-        v=types.SimpleNamespace(fmt=fmt),
+        v=types.SimpleNamespace(fmt=fmt, name=name),
         _is_ascend_runtime=lambda: ascend,
         cann_baseline=native,
         cusparse_baseline=other,
     )
     actual = eval(
-        compile(ast.Expression(assignment.value), "<SpMM baseline selection>", "eval"),
+        compile(ast.Expression(assignment.value), "<baseline selection>", "eval"),
         namespace,
     )
-    assert actual is (native if ascend and fmt in ("coo", "csr", "csc") else other)
+    assert actual is (native if ascend and use_cann else other)
 
 
 def test_primary_spmm_golden_uses_quantized_values_and_wide_accumulation():
