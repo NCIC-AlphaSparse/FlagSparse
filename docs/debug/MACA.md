@@ -1,9 +1,41 @@
-# MetaX / MACA（C550）：65 变体验证任务
+# MetaX / MACA（C550）：108 项交付验证
 
 `FLAGSPARSE_BACKEND=metax`。环境搭建、交付复现见 [`../MACA.md`](../MACA.md)。背景见本目录
 [`README.md`](README.md)。
 
-## optest 验证
+## 2027 Q1 全量复现
+
+按 [optest 环境准备](OPTEST_CORE_VALIDATION.md#2-准备环境) 安装依赖，在仓库根目录执行。
+按实际分配的物理卡号调整 `GPU_ID`，保留厂商 SDK 和 Python 环境。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export FLAGSPARSE_BACKEND=metax FLAGOS_GPU_VENDOR=metax
+export FLAGSPARSE_MACA_VENDOR=torch
+export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+export PYTORCH_CONFIG_STREAM_POOLS=1,1,1
+GPU_ID=0
+OUT=$(mktemp -d "$PWD/pytest_results_metax_108_XXXXXXXX")
+echo "$OUT"
+python -m tools.run_optest --delivery --gpus "$GPU_ID" --benchmark-input tests/data \
+  --h800-reference --timeout 4500 --dump-output --output-dir "$OUT/results"
+```
+
+2026-12-30 的单卡报告覆盖 17 个父算子、108 个交付变体，精度和性能各通过 108 项。
+复测时确认命令退出码为 0，检查 `$OUT/results/summary.json` 的 `accuracy_counts`
+和 `performance_counts`，并核对有无缺失基线。以下路径相对于 `$OUT/results`。
+
+C550 使用 64 线程的 wave。此次调整限制了 CSR SpMV 的工作组大小，并为 FP16 转置复用同一流上的结构计划。
+回归时除 108 项外，可单独执行 `python -m pytest tests/pytest/test_spmv_csr_maca_accuracy.py -q`，
+检查修改矩阵值后是否仍能得到正确结果。
+
+SpSV 的 FP32、int32 索引、下三角、非转置用例在上述配置下直接调用 mcSPARSE。
+请确认 `libmcsparse.so` 可由系统加载，或位于 `$MACA_PATH/lib`（默认 `/opt/maca/lib`）。
+检查 `spsv_csr/performance_result.json` 和 `spsv_coo/performance_result.json` 中的
+`vendor_route` 和 `vendor_ms`。mcSPARSE 每轮计入工作区大小查询、分配、分析和求解，
+FlagSparse 每轮重新分析并求解。两项各测 9 个方阵，非方阵 `GL7d14` 应跳过。
+
+## optest 冒烟验证
 
 C550 的 optest 真机验证记录见本文末尾 2026-11-20 一节。按 [公共步骤](README.md#flagos-optest-验证)安装后，确认 `flagos-gpu-check` 返回 `metax`，设备为 C550。先用单矩阵验证 CSR SpMV 和 SDDMM，使用本机 PyTorch 对照。
 

@@ -597,7 +597,12 @@ flagsparseStatus_t run_coo_mixed(flagsparseHandle_t handle, const SpMatDescr* A,
     const DenseStrides cs = mixed_strides_of(C);
     const int64_t stride_bk = transposes(opB) ? bs.col : bs.row;
     const int64_t stride_bn = transposes(opB) ? bs.row : bs.col;
-    const int block_n = mixed_block_n(C->cols);
+    // Batch the INT8 COO entries for the narrow MUSA output. This keeps the
+    // scatter path usable with unsorted rows and requires no preprocessing.
+    const bool batched = musa_backend() && A->value_type == FLAGSPARSE_R_8I &&
+        !acc_is_i32 && C->cols == 8;
+    const int block_n = batched ? 8 : mixed_block_n(C->cols);
+    const int block_nnz = batched ? 32 : 1;
 
     std::string sig;
     sig.reserve(176);
@@ -608,6 +613,7 @@ flagsparseStatus_t run_coo_mixed(flagsparseHandle_t handle, const SpMatDescr* A,
     sig += "*"; sig += xt; sig += ":16,";  // B
     sig += "i32,i32,i64,i64,i64,i64,";
     sig += std::to_string(block_n);
+    if (batched) sig += "," + std::to_string(block_nnz);
 
     std::vector<jit::Arg> args;
     args.reserve(11);
@@ -626,9 +632,11 @@ flagsparseStatus_t run_coo_mixed(flagsparseHandle_t handle, const SpMatDescr* A,
     std::string err;
     const flagsparseStatus_t st = jit::launch(
         jit::codegen_module("mixed_spmx.py"),
-        acc_is_i32 ? "coo_spmm_mixed_i32acc" : "coo_spmm_mixed_f32acc", sig,
-        ctx(handle)->stream, A->nnz, (C->cols + block_n - 1) / block_n, 1,
-        /*num_warps=*/2, /*num_stages=*/3, args, &err);
+        batched ? "_coo_spmm_mixed_batched_f32"
+                : (acc_is_i32 ? "coo_spmm_mixed_i32acc" : "coo_spmm_mixed_f32acc"), sig,
+        ctx(handle)->stream, (A->nnz + block_nnz - 1) / block_nnz,
+        (C->cols + block_n - 1) / block_n, 1,
+        /*num_warps=*/batched ? 4 : 2, /*num_stages=*/batched ? 1 : 3, args, &err);
     if (st != FLAGSPARSE_STATUS_SUCCESS) ctx(handle)->last_error = err;
     return st;
 }
@@ -857,12 +865,12 @@ bool transpose_gather_available(const SpMatDescr* A) {
         std::strcmp(flagsparseGetBackendName(), "cuda") == 0;
 }
 
-// COO float32 A^T on CUDA takes the same gather route as CSR: its scratch is the
-// row offsets (16-byte aligned) followed by the transposed topology.
-bool coo_transpose_gather(const SpMatDescr* A, flagsparseOperation_t opA) {
+// The row offsets (16-byte aligned) precede the transposed gather topology.
+bool coo_transpose_gather(const SpMatDescr* A, flagsparseOperation_t opA, int64_t n) {
     return A->format == FLAGSPARSE_FORMAT_COO && transposes(opA) &&
-        A->value_type == FLAGSPARSE_R_32F &&
-        (std::strcmp(flagsparseGetBackendName(), "cuda") == 0 || musa_backend());
+        ((A->value_type == FLAGSPARSE_R_32F &&
+          (std::strcmp(flagsparseGetBackendName(), "cuda") == 0 || musa_backend())) ||
+         (musa_backend() && A->value_type == FLAGSPARSE_C_32F && n == 8 && gather_i32(A)));
 }
 
 size_t coo_offsets_bytes(const SpMatDescr* A) {
@@ -927,22 +935,28 @@ size_t transpose_topology_bytes(const SpMatDescr* A) {
 // Builds the COO's row offsets and, on its gather route, the transposed topology
 // of that CSR view -- remembered on A, since the view is a temporary.
 flagsparseStatus_t prepare_coo_transpose(SpMatDescr* A, flagsparseOperation_t opA,
-                                         void* buffer) {
+                                         int64_t n, void* buffer) {
     if (A->coo_offsets_buffer != buffer) {
         if (flagsparseStatus_t s = build_coo_row_offsets(A, buffer)) return s;
     }
     const bool complex = transposes(opA) && A->value_type == FLAGSPARSE_C_32F;
-    if (!complex && !coo_transpose_gather(A, opA)) return FLAGSPARSE_STATUS_SUCCESS;
+    const bool gather = coo_transpose_gather(A, opA, n);
+    if (!complex && !gather) return FLAGSPARSE_STATUS_SUCCESS;
     void* topology = static_cast<unsigned char*>(buffer) + coo_offsets_bytes(A);
-    if (A->spmm_transpose_buffer == topology) return FLAGSPARSE_STATUS_SUCCESS;
+    const bool musa_gather = gather && musa_backend();
+    void*& prepared = musa_gather ? A->sparse_gather_buffer : A->spmm_transpose_buffer;
+    if (prepared == topology) return FLAGSPARSE_STATUS_SUCCESS;
     SpMatDescr T = coo_csr_view(A, buffer);
-    if (!complex && musa_backend()) {
+    if (musa_gather) {
         if (flagsparseStatus_t s = prepare_sparse_gather(&T, topology)) return s;
-        A->spmm_transpose_buffer = topology;
+        A->sparse_gather_buffer = topology;
+        A->spmm_transpose_buffer = nullptr;
+        A->transpose_max_row_nnz = T.transpose_max_row_nnz;
         return FLAGSPARSE_STATUS_SUCCESS;
     }
     if (flagsparseStatus_t s = prepare_transpose_topology(&T, topology)) return s;
     A->spmm_transpose_buffer = topology;
+    A->sparse_gather_buffer = nullptr;
     A->transpose_max_row_nnz = T.transpose_max_row_nnz;
     return FLAGSPARSE_STATUS_SUCCESS;
 }
@@ -1216,22 +1230,22 @@ flagsparseStatus_t run(flagsparseHandle_t handle, flagsparseOperation_t opA,
                 "flagsparseSpMM_bufferSize; it holds the row-offsets array.";
             return FLAGSPARSE_STATUS_INVALID_VALUE;
         }
-        if (flagsparseStatus_t s = prepare_coo_transpose(A, opA, externalBuffer)) return s;
+        if (flagsparseStatus_t s = prepare_coo_transpose(A, opA, ops.n, externalBuffer)) return s;
         SpMatDescr T = coo_csr_view(A, externalBuffer);
+        if (coo_transpose_gather(A, opA, ops.n)) {
+            if (musa_backend()) {
+                return launch_sparse_gather(handle, &T, B->values, C->values,
+                    C->rows, ops.n, ops.stride_bk, ops.stride_bn, ops.stride_cm, ops.stride_cn,
+                    ops.alpha_re, ops.alpha_im, ops.beta_re, ops.beta_im,
+                    opA == FLAGSPARSE_OPERATION_CONJUGATE_TRANSPOSE, A->sparse_gather_buffer,
+                    true, ops.complex_op);
+            }
+            return run_csr_transpose_gather(handle, &T, B, C, ops, A->spmm_transpose_buffer);
+        }
         if (csr_complex_transpose(&T, opA)) {
             // The row offsets precede the cached topology and live conjugated values.
             return run_csr_transpose_permuted(handle, opA, &T, B, C, computeType, ops,
                                               A->spmm_transpose_buffer);
-        }
-        if (coo_transpose_gather(A, opA)) {
-            if (musa_backend()) {
-                T.sparse_gather_buffer = A->spmm_transpose_buffer;
-                return launch_sparse_gather(handle, &T, B->values, C->values,
-                    C->rows, ops.n, ops.stride_bk, ops.stride_bn, ops.stride_cm, ops.stride_cn,
-                    ops.alpha_re, ops.alpha_im, ops.beta_re, ops.beta_im,
-                    false, A->spmm_transpose_buffer, true);
-            }
-            return run_csr_transpose_gather(handle, &T, B, C, ops, A->spmm_transpose_buffer);
         }
         return run_csr_transpose_atomic(handle, &T, B, C, ops);
     }
@@ -1293,17 +1307,18 @@ flagsparseStatus_t flagsparseSpMM_bufferSize(
             *bufferSize = (transpose_ptr_count(A) + 2 * transpose_nnz_count(A)) * sizeof(int64_t);
         }
         if (A->format == FLAGSPARSE_FORMAT_COO) {
+            const bool gather = coo_transpose_gather(A, opA, dnmat(matC)->cols);
+            if (musa_backend() && gather) {
+                SpMatDescr T = coo_csr_view(A, nullptr);
+                *bufferSize = coo_offsets_bytes(A) + gather_bytes(&T);
+                return FLAGSPARSE_STATUS_SUCCESS;
+            }
             if (transposes(opA) && A->value_type == FLAGSPARSE_C_32F) {
                 *bufferSize = coo_offsets_bytes(A) + transpose_topology_bytes(A) +
                               static_cast<size_t>(A->nnz) * dtype_size(A->value_type);
                 return FLAGSPARSE_STATUS_SUCCESS;
             }
-            if (musa_backend() && coo_transpose_gather(A, opA)) {
-                SpMatDescr T = coo_csr_view(A, nullptr);
-                *bufferSize = coo_offsets_bytes(A) + gather_bytes(&T);
-                return FLAGSPARSE_STATUS_SUCCESS;
-            }
-            *bufferSize = coo_transpose_gather(A, opA)
+            *bufferSize = gather
                 ? coo_offsets_bytes(A) + transpose_topology_bytes(A)
                 : static_cast<size_t>(A->rows + 1) * sizeof(std::int32_t);
         }
@@ -1344,7 +1359,9 @@ flagsparseStatus_t flagsparseSpMM_preprocess(
         if (A->format == FLAGSPARSE_FORMAT_COO) {
             if (A->rows == 0) return FLAGSPARSE_STATUS_SUCCESS;
             if (externalBuffer == nullptr) return FLAGSPARSE_STATUS_INVALID_VALUE;
-            if (transposes(opA)) return prepare_coo_transpose(A, opA, externalBuffer);
+            if (transposes(opA)) {
+                return prepare_coo_transpose(A, opA, dnmat(matC)->cols, externalBuffer);
+            }
             return build_coo_row_offsets(A, externalBuffer);
         }
         int64_t unused = 0;

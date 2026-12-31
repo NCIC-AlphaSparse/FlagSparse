@@ -12,26 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Triangular-solve kernels -- re-exported, not copied. No wrappers needed.
+"""C API triangular-solve kernels.
 
-The chain-wave route: workers take rows from an atomic counter and spin on a
-ready flag until every dependency of their row has been published. That gives
-one kernel for the whole solve instead of a level-by-level launch, and the
-accumulator type is already a bool constexpr (USE_FP64_ACC), so unlike
-spmm_csr.py this module needs no jit wrappers.
-
-Two things the dispatch layer has to guarantee, because the kernel assumes them:
-
-* ``ready`` (n_rows int32) and ``row_counter`` (1 int32) must be ZERO at launch.
-  They are the caller's scratch, sized by flagsparseSpSV_bufferSize and cleared
-  by the solve.
-* Column indices must be sorted ascending within a row. The scan walks a row and
-  stops at the diagonal, so an unsorted row stops early and silently drops
-  terms. flagsparseSpSV_analysis checks it.
-
-Over-subscribing workers is safe: a program only waits on rows with a lower
-logical index, which can only have been claimed by a resident program. See the
-kernel docstring.
+The imported chain-wave kernels claim rows from an atomic counter and wait on
+the dependencies' ready flags. The dispatch layer clears both in scratch before
+the solve. MUSA FP32 CSR and COO use the level kernel with a row order computed
+during analysis. Analysis checks that each row's columns are sorted.
 """
 
 import os as _os
@@ -39,6 +25,9 @@ import sys as _sys
 
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import _bootstrap  # noqa: F401,E402
+
+import triton
+import triton.language as tl
 
 from flagsparse.sparse_operations.spsv import (  # noqa: E402,F401
     _spsv_csr_cw_kernel,
@@ -86,4 +75,46 @@ __all__ += [
     "_spsv_sell_cw_kernel_alg1_complex",
     "_spsv_sell_slice_kernel_alg2",
     "_spsv_sell_slice_kernel_alg2_complex",
+    "spsv_f32_level",
 ]
+
+
+@triton.jit
+def spsv_f32_level(
+    data_ptr, indices_ptr, indptr_ptr, b_ptr, x_ptr, row_map_ptr,
+    alpha, begin, end, LOWER: tl.constexpr, UNIT_DIAG: tl.constexpr,
+    EMPTY: tl.constexpr, ROWS: tl.constexpr, ENTRIES: tl.constexpr,
+):
+    logical = begin + tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    active = logical < end
+    row = tl.load(row_map_ptr + logical, active, other=0)
+    rhs = alpha * tl.load(b_ptr + row, active, other=0.0)
+    if EMPTY:
+        result = rhs if UNIT_DIAG else tl.zeros((ROWS,), tl.float32)
+    else:
+        start = tl.load(indptr_ptr + row, active, other=0)
+        stop = tl.load(indptr_ptr + row + 1, active, other=0)
+        length = stop - start
+        lanes = tl.arange(0, ENTRIES)
+        partial = tl.zeros((ROWS, ENTRIES), tl.float32)
+        diagonal = tl.zeros((ROWS, ENTRIES), tl.float32)
+        found = tl.full((ROWS, ENTRIES), False, tl.int1)
+        for chunk in range(tl.cdiv(tl.max(length, axis=0), ENTRIES)):
+            slot = chunk * ENTRIES + lanes
+            valid = slot[None, :] < length[:, None]
+            offset = start[:, None] + tl.where(valid, slot[None, :], 0)
+            col = tl.load(indices_ptr + offset, valid, other=0)
+            dep = valid & ((col < row[:, None]) if LOWER else (col > row[:, None]))
+            coeff = tl.load(data_ptr + offset, dep, other=0.0)
+            solved = tl.load(x_ptr + col, dep, other=0.0)
+            partial += coeff * solved
+            if not UNIT_DIAG:
+                diag = valid & (col == row[:, None])
+                diagonal += tl.load(data_ptr + offset, diag, other=0.0)
+                found = found | diag
+        result = rhs - tl.sum(partial, axis=1)
+        if not UNIT_DIAG:
+            divisor = tl.sum(diagonal, axis=1)
+            divisor = tl.where(tl.abs(divisor) < 1e-6, 1.0, divisor)
+            result = tl.where(tl.sum(found.to(tl.int32), axis=1) > 0, result / divisor, 0.0)
+    tl.store(x_ptr + row, tl.where(result == result, result, 0.0), active)

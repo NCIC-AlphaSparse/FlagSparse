@@ -64,7 +64,11 @@ inline flagsparseStatus_t prepare_sparse_gather(SpMatDescr* A, void* buffer) {
         if (col < 0 || col >= output_rows) return FLAGSPARSE_STATUS_INVALID_VALUE;
         ++ptr[col + 1];
     }
-    for (int64_t r = 0; r < output_rows; ++r) ptr[r + 1] += ptr[r];
+    int64_t longest = 0;
+    for (int64_t r = 0; r < output_rows; ++r) {
+        longest = std::max(longest, ptr[r + 1]);
+        ptr[r + 1] += ptr[r];
+    }
     std::vector<int64_t> cursor(ptr, ptr + output_rows);
     if (at(offsets, os, 0) != base || at(offsets, os, source_rows) != A->nnz + base)
         return FLAGSPARSE_STATUS_INVALID_VALUE;
@@ -85,6 +89,7 @@ inline flagsparseStatus_t prepare_sparse_gather(SpMatDescr* A, void* buffer) {
         if (auto s = adaptor::memcpy_h2d(reinterpret_cast<adaptor::DevicePtr>(buffer), topology.data(), topology.size() * sizeof(int64_t))) return s;
     }
     A->sparse_gather_buffer = buffer;
+    A->transpose_max_row_nnz = longest;
     return FLAGSPARSE_STATUS_SUCCESS;
 }
 // nnz-balanced f32 scatter uses native source IDs prepared once, avoiding the
@@ -114,7 +119,7 @@ inline flagsparseStatus_t launch_sparse_scatter(flagsparseHandle_t handle, SpMat
 inline flagsparseStatus_t launch_sparse_gather(flagsparseHandle_t handle, SpMatDescr* A,
     void* B, void* C, int64_t m, int64_t n, int64_t sbk, int64_t sbn,
     int64_t scm, int64_t scn, double ar, double ai, double br, double bi,
-    bool conjugate, void* buffer, bool indirect) {
+    bool conjugate, void* buffer, bool indirect, bool packed_complex = false) {
     if (indirect && A->sparse_gather_buffer != buffer) {
         if (auto s = prepare_sparse_gather(A, buffer)) return s;
     }
@@ -124,6 +129,33 @@ inline flagsparseStatus_t launch_sparse_gather(flagsparseHandle_t handle, SpMatD
     // scatter accumulation in cancellation-sensitive fp32 outputs.
     if (n == 1 && indirect && !complex && average < 12.)
         return launch_sparse_scatter(handle, A, B, C, m, ar, br, buffer);
+    if (packed_complex && n == 8 && sbk == 16 && sbn == 2 && scm == 16 && scn == 2) {
+        const bool short_rows = average < 8. && A->transpose_max_row_nnz <= 32;
+        const bool skewed = A->transpose_max_row_nnz > 256;
+        const int r = skewed ? 4 : 16;
+        const int k = skewed ? 8 : (short_rows ? 1 : 4);
+        const int warps = skewed ? 4 : (short_rows ? 2 : 8);
+        auto* ptr = static_cast<unsigned char*>(buffer);
+        const size_t ib = sizeof(int32_t);
+        auto* order = ptr + gather_ptr_count(A) * ib;
+        auto* rows = order + gather_nnz_count(A) * ib;
+        std::string sig = "*fp32:16,*i32:16,*i32:16,*i32:16,*fp32:16,*fp32:16,i32,fp32,fp32,fp32,fp32,";
+        sig += std::to_string(r) + "," + std::to_string(k);
+        sig += conjugate ? ",True" : ",False";
+        sig += (ar == 1. && ai == 0.) ? ",True" : ",False";
+        sig += (br != 0. || bi != 0.) ? ",True" : ",False";
+        std::vector<jit::Arg> args;
+        for (void* p : {A->values, static_cast<void*>(ptr), static_cast<void*>(order),
+                        static_cast<void*>(rows), B, C})
+            args.push_back(jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(p)));
+        args.push_back(jit::Arg::i(static_cast<int32_t>(m)));
+        for (double x : {ar, ai, br, bi}) args.push_back(jit::Arg::f(static_cast<float>(x)));
+        std::string err;
+        auto s = jit::launch(jit::codegen_module("sparse_gather.py"), "sparse_gather_spmm_c32_packed",
+            sig, ctx(handle)->stream, (m + r - 1) / r, 1, 1, warps, 1, args, &err);
+        if (s != FLAGSPARSE_STATUS_SUCCESS) ctx(handle)->last_error = err;
+        return s;
+    }
     const bool stream = n == 8;
     const bool packed_rows = std::strcmp(adaptor::backend_name(), "musa") == 0 &&
         !complex && n == 8 && sbk == 8 && sbn == 1 && scm == 8 && scn == 1;

@@ -307,6 +307,8 @@ def _spsv_csv_fieldnames():
 
 def _vendor_reference_route():
     backend = fs_common._expected_vendor_sparse_backend()
+    if fs_common._is_maca_runtime() and backend == "torch":
+        return "mcSPARSE direct SpSV for FP32/int32 lower NON"
     if backend == "hipsparse":
         return "hipSPARSE direct API"
     if backend == "cupy_cusparse":
@@ -1370,6 +1372,70 @@ def _cupy_spsolve_csr_with_op(
         return None, None, str(exc), None, None, None, None
 
 
+def _benchmark_csv_vendor(data, indices, indptr, shape, b, op_mode, lower, fmt, ref):
+    if not (
+        fs_common._is_maca_runtime()
+        and fs_common._expected_vendor_sparse_backend() == "torch"
+    ):
+        return _cupy_spsolve_csr_with_op(data, indices, indptr, shape, b, op_mode, lower)
+    if not (
+        lower
+        and op_mode == "NON"
+        and data.dtype == b.dtype == torch.float32
+        and indices.dtype == indptr.dtype == torch.int32
+        and shape[0] == shape[1]
+    ):
+        return (
+            None,
+            None,
+            "mcSPARSE benchmark supports square FP32/int32 lower NON",
+            None,
+            None,
+            None,
+            None,
+        )
+    if ref is None:
+        return None, None, "SpSV correctness reference unavailable", None, None, None, None
+
+    from maca_spsv_reference import spsv_calls
+
+    try:
+        values, cols, rows = _extract_triangular_csr(
+            data, indices, indptr, shape, lower=True
+        )
+        if fmt == "COO":
+            _, rows, cols = _csr_to_coo(values, cols, rows, shape, torch.int32)
+        warmup, iters = _spsv_benchmark_schedule(values.numel(), op_mode, data.dtype, fmt)
+        times = []
+        with spsv_calls(values, rows.int(), cols.int(), shape, b, fmt=fmt) as (
+            analyze,
+            solve,
+        ):
+            atol, rtol = _tol_for_dtype(data.dtype)
+            for step in range(warmup + iters):
+                fs_spsv_impl._ACCEL.synchronize()
+                start = time.perf_counter()
+                with analyze() as descr:
+                    fs_spsv_impl._ACCEL.synchronize()
+                    x = solve(descr)
+                elapsed = (time.perf_counter() - start) * 1000.0
+                if step == 0 and not torch.allclose(x, ref, atol=atol, rtol=rtol):
+                    raise ValueError("mcSPARSE result differs from the SpSV correctness reference")
+                if step >= warmup:
+                    times.append(elapsed)
+        return (
+            _allinone_filtered_avg_ms(times),
+            x,
+            None,
+            f"mcSPARSE {fmt} SpSV (buffer size, workspace, analysis and solve)",
+            None,
+            None,
+            None,
+        )
+    except (OSError, AttributeError, RuntimeError, ValueError) as exc:
+        return None, None, str(exc), None, None, None, None
+
+
 def run_spsv_synthetic_all(lower=True, alg_num=None):
     if not fs_spsv_impl._ACCEL.is_available():
         print("CUDA is not available. Please run on a GPU-enabled system.")
@@ -1716,8 +1782,8 @@ def _finalize_csv_row(
         vendor_buffer_ms,
         vendor_analysis_ms,
         vendor_solve_ms,
-    ) = _cupy_spsolve_csr_with_op(
-        data, indices, indptr, shape, b, op_mode, lower
+    ) = _benchmark_csv_vendor(
+        data, indices, indptr, shape, b, op_mode, lower, "COO", x_ref
     )
     if x_vendor is not None:
         x_cmp = x
@@ -1896,8 +1962,8 @@ def _finalize_csv_row_csr_full(
         vendor_buffer_ms,
         vendor_analysis_ms,
         vendor_solve_ms,
-    ) = _cupy_spsolve_csr_with_op(
-        data, indices, indptr, shape, b, op_mode, lower
+    ) = _benchmark_csv_vendor(
+        data, indices, indptr, shape, b, op_mode, lower, "CSR", x_ref
     )
     if x_vendor is not None:
         x_cmp = x

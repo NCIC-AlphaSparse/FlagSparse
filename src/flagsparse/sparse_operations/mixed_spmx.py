@@ -2762,6 +2762,29 @@ def _coo_spmm_mixed_kernel(
     tl.atomic_add(c_ptr + row * stride_cm + n_offs * stride_cn, a * b, mask=n_mask)
 
 
+@triton.jit
+def _coo_spmm_mixed_batched_f32(
+    c_ptr, data_ptr, rows_ptr, cols_ptr, b_ptr, nnz, n_dense,
+    stride_bk, stride_bn, stride_cm, stride_cn,
+    BLOCK_N: tl.constexpr, BLOCK_NNZ: tl.constexpr,
+):
+    entries = tl.program_id(0) * BLOCK_NNZ + tl.arange(0, BLOCK_NNZ)
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    active = entries < nnz
+    mask = active[:, None] & (columns[None, :] < n_dense)
+    rows = tl.load(rows_ptr + entries, active, other=0)
+    cols = tl.load(cols_ptr + entries, active, other=0)
+    values = tl.load(data_ptr + entries, active, other=0).to(tl.float32)
+    dense = tl.load(
+        b_ptr + cols[:, None] * stride_bk + columns[None, :] * stride_bn,
+        mask, other=0,
+    ).to(tl.float32)
+    tl.atomic_add(
+        c_ptr + rows[:, None] * stride_cm + columns[None, :] * stride_cn,
+        values[:, None] * dense, mask, sem="relaxed",
+    )
+
+
 def spmm_coo_mixed(data, row, col, B, shape, *, op=None, transpose=None,
                    out=None, out_dtype=None, return_time=False):
     """``B`` may be any 2D strided view (column-major, or a transposed ``op_b``)."""

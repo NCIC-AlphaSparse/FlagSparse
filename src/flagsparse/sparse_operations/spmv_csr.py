@@ -373,6 +373,12 @@ def _clip_spmv_opt_launch_spec(spec, device_props):
     if device_props["backend"] == "hip":
         max_supported = min(max_supported, 8)
         spec["block_size"] = min(int(spec["block_size"]), 512)
+    if (
+        device_props["backend"] == "metax"
+        and "c550" in device_props.get("device_name", "").lower()
+    ):
+        # Triton uses 64-lane waves and caps a C550 workgroup at 512 threads.
+        max_supported = min(max_supported, 8)
     spec["num_warps"] = max(1, min(int(spec["num_warps"]), max_supported))
     spec["num_stages"] = max(1, int(spec["num_stages"]))
     return spec
@@ -992,9 +998,14 @@ def _transpose_csr_for_spmv(data, indices, indptr, shape, conjugate=False):
     if conjugate and _is_complex_dtype(data.dtype):
         transposed_data = transposed_data.conj().resolve_conj()
 
-    nnz_per_transposed_row = torch.bincount(sorted_cols, minlength=n_cols)
-    transposed_indptr64 = torch.zeros(n_cols + 1, dtype=torch.int64, device=device)
-    transposed_indptr64[1:] = torch.cumsum(nnz_per_transposed_row, dim=0)
+    if _is_mthreads_runtime():
+        # MUSA bincount can lose updates for repeated sorted indices.
+        boundaries = torch.arange(n_cols + 1, dtype=sorted_cols.dtype, device=device)
+        transposed_indptr64 = torch.searchsorted(sorted_cols, boundaries)
+    else:
+        nnz_per_transposed_row = torch.bincount(sorted_cols, minlength=n_cols)
+        transposed_indptr64 = torch.zeros(n_cols + 1, dtype=torch.int64, device=device)
+        transposed_indptr64[1:] = torch.cumsum(nnz_per_transposed_row, dim=0)
     out_index_dtype = indices.dtype if n_rows <= _INDEX_LIMIT_INT32 else torch.int64
     out_indptr_dtype = indptr.dtype if nnz <= _INDEX_LIMIT_INT32 else torch.int64
     return (
@@ -1188,9 +1199,13 @@ def prepare_spmv_csr(
         prepared.iluvatar_f32_row_tile = _iluvatar_f32_row_tile_config(prepared.max_row_nnz)
     if _spmv_transpose_scatter_enabled(prepared):
         from . import _spmv_csr_transpose
-        prepared.transpose_plan = _spmv_csr_transpose.prepare(
-            kernel_indices, kernel_indptr, shape
-        )
+
+        if data.dtype == torch.float16:
+            _spmv_csr_transpose.prepare_maca_half(kernel_indices, kernel_indptr, shape)
+        else:
+            prepared.transpose_plan = _spmv_csr_transpose.prepare(
+                kernel_indices, kernel_indptr, shape
+            )
     # C550 uses row gathers for half values and for complex matrices with
     # enough entries per row to amortize the reduction. Very sparse complex
     # matrices retain segbin, which avoids long-row imbalance in this regime.
@@ -2161,8 +2176,18 @@ def _execute_spmv_route(prepared, x, out=None, timing=False):
 
 def _spmv_transpose_scatter_enabled(prepared):
     # Explicit algorithm requests retain their reduction and tuning contracts.
-    return (prepared.transpose and prepared.alg_requested == "auto"
-            and prepared.data.dtype in (torch.float32, torch.complex64))
+    return (
+        prepared.transpose
+        and prepared.alg_requested == "auto"
+        and (
+            prepared.data.dtype in (torch.float32, torch.complex64)
+            or (
+                _is_maca_runtime()
+                and prepared.data.dtype == torch.float16
+                and prepared.config_source != "explicit"
+            )
+        )
+    )
 
 
 def _execute_spmv_route_with_fallback(prepared, x, out=None, timing=False):
@@ -2272,7 +2297,10 @@ def flagsparse_spmv_csr_run(
             and not nnz_balanced
         )
         if scatter:
-            compute_dtype = str(actual.data.dtype).removeprefix("torch.")
+            compute_dtype = (
+                "float32" if actual.data.dtype == torch.float16
+                else str(actual.data.dtype).removeprefix("torch.")
+            )
         if non_gather:
             compute_dtype = "complex64" if actual.data.is_complex() else "float32"
         if nnz_balanced:

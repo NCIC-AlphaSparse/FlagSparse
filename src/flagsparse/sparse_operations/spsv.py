@@ -1135,7 +1135,40 @@ def _benchmark_spsv_csr_sparse_ref(
     return result
 
 
-def _prepare_spsv_inputs(data, indices, indptr, b, shape):
+@triton.jit
+def _spsv_lower_csr_structure(I, P, SUMMARY, N, NNZ, R: tl.constexpr, K: tl.constexpr):
+    # Invalid storage takes precedence over unsorted rows or repeated diagonals.
+    pid = tl.program_id(0)
+    rows = pid * R + tl.arange(0, R)
+    valid = rows < N
+    start = tl.load(P + rows, valid, 0)
+    end = tl.load(P + rows + 1, valid, 0)
+    bad_ptr = valid & (
+        (start < 0) | (end > NNZ) | (end < start)
+        | ((rows == 0) & (start != 0)) | ((rows == N - 1) & (end != NNZ))
+    )
+    length = tl.where(bad_ptr, 0, end - start)
+    width = tl.max(length, 0)
+    lanes = tl.arange(0, K)
+    problems = tl.full((R, K), 0, tl.int32)
+    for base in range(0, width, K):
+        pos = start[:, None] + base + lanes[None, :]
+        live = valid[:, None] & ~bad_ptr[:, None] & (pos < end[:, None])
+        col = tl.load(I + pos, live, 0)
+        next_col = tl.load(I + pos + 1, live & (pos + 1 < end[:, None]), 0)
+        same_row = live & (pos + 1 < end[:, None])
+        issue = tl.where(same_row & (col == rows[:, None]) & (next_col == col), 1, 0)
+        issue = tl.where(same_row & (next_col < col), 2, issue)
+        issue = tl.where(live & ((col < 0) | (col >= N)), 3, issue)
+        problems = tl.maximum(problems, issue)
+    status = tl.maximum(
+        tl.max(tl.max(problems, 1), 0), 4 * tl.max(bad_ptr.to(tl.int32), 0)
+    )
+    tl.store(SUMMARY + 2 * pid, status)
+    tl.store(SUMMARY + 2 * pid + 1, width.to(tl.int32))
+
+
+def _prepare_spsv_inputs(data, indices, indptr, b, shape, *, maca_lower=False):
     """Validate and normalize inputs for sparse solve A x = b with CSR A."""
     if not all(torch.is_tensor(t) for t in (data, indices, indptr, b)):
         raise TypeError("data, indices, indptr, b must all be torch.Tensor")
@@ -1165,6 +1198,27 @@ def _prepare_spsv_inputs(data, indices, indptr, b, shape):
     if b.dtype != data.dtype:
         raise TypeError("b dtype must match data dtype")
 
+    if (
+        maca_lower
+        and data.dtype == torch.float32
+        and 0 < n_rows == n_cols < _INDEX_LIMIT_INT32 - 64
+        and data.numel() < _INDEX_LIMIT_INT32 - 64
+        and data.device == indices.device == indptr.device == b.device
+    ):
+        columns, offsets = indices.contiguous(), indptr.contiguous()
+        blocks = triton.cdiv(n_rows, 8)
+        summary = torch.empty((blocks, 2), dtype=torch.int32, device=data.device)
+        _spsv_lower_csr_structure[(blocks,)](
+            columns, offsets, summary, n_rows, data.numel(), 8, 16, num_warps=2,
+        )
+        status, max_nnz = summary.amax(dim=0).tolist()
+        if status < 3:
+            return (
+                data.contiguous(), indices.dtype, columns, offsets.to(torch.int64),
+                b.contiguous(), n_rows, n_cols, (status < 2, max_nnz, status == 0),
+            )
+        # Keep the detailed input errors of the general validator.
+
     indices64 = indices.to(torch.int64).contiguous()
     indptr64 = indptr.to(torch.int64).contiguous()
     if indices64.numel() > 0 and int(indices64.max().item()) > _INDEX_LIMIT_INT32:
@@ -1193,6 +1247,7 @@ def _prepare_spsv_inputs(data, indices, indptr, b, shape):
         b.contiguous(),
         n_rows,
         n_cols,
+        None,
     )
 
 
@@ -2697,13 +2752,24 @@ def _prepare_spsv_csr_system(
     unit_diagonal,
     requested_solve_kind=None,
     storage_view="csr_as_csc",
+    structure=None,
 ):
     if trans_mode == "N":
-        data, indices64, indptr64 = _maybe_sort_csr_rows(
-            data, indices64, indptr64, n_rows, n_cols, lower=lower
-        )
+        if structure is None:
+            data, indices64, indptr64 = _maybe_sort_csr_rows(
+                data, indices64, indptr64, n_rows, n_cols, lower=lower
+            )
+            _, avg_nnz_per_row, max_nnz_per_row = _spsv_csr_row_length_summary(
+                indptr64, n_rows
+            )
+        else:
+            sorted_rows, max_nnz_per_row, unique_diagonal = structure
+            avg_nnz_per_row = data.numel() / n_rows
+            if not sorted_rows:
+                data, indices64, indptr64 = _sort_csr_rows(
+                    data, indices64.to(torch.int64), indptr64, n_rows, n_cols, lower=lower
+                )
         requested_route = _normalize_requested_spsv_route(requested_solve_kind, trans_mode)
-        _, avg_nnz_per_row, max_nnz_per_row = _spsv_csr_row_length_summary(indptr64, n_rows)
         base_stats = _build_spsv_cw_matrix_stats(
             indptr64,
             n_rows,
@@ -2864,6 +2930,8 @@ def _prepare_spsv_csr_system(
             "matrix_stats": matrix_stats,
             "route_name": route_name,
         }
+        if default_solve_kind == "csr_smblk" and structure is not None and sorted_rows and unique_diagonal:
+            cw_plan["maca_smblk_lanes"] = 8 if avg_nnz_per_row <= 12 else 16
         if level_meta is not None:
             cw_plan.update(
                 {
@@ -2929,8 +2997,13 @@ def _resolve_spsv_csr_runtime(
     input_indices = indices
     input_indptr = indptr
     trans_mode = _normalize_spsv_transpose_mode(transpose)
-    data, input_index_dtype, indices, indptr, b, n_rows, n_cols = _prepare_spsv_inputs(
-        data, indices, indptr, b, shape
+    route = _normalize_requested_spsv_route(requested_solve_kind, trans_mode)
+    data, input_index_dtype, indices, indptr, b, n_rows, n_cols, structure = _prepare_spsv_inputs(
+        data, indices, indptr, b, shape,
+        maca_lower=(
+            _is_maca_runtime() and lower and trans_mode == "N" and not unit_diagonal
+            and route in (None, "csr_smblk")
+        ),
     )
     original_output_dtype = None
     if n_rows != n_cols:
@@ -2948,7 +3021,7 @@ def _resolve_spsv_csr_runtime(
         lower,
         trans_mode,
         unit_diagonal,
-        _normalize_requested_spsv_route(requested_solve_kind, trans_mode),
+        route,
         _normalize_spsv_storage_view(storage_view),
     )
     cached = _spsv_cache_get(_SPSV_CSR_PREPROCESS_CACHE, preprocess_key)
@@ -2964,6 +3037,7 @@ def _resolve_spsv_csr_runtime(
             unit_diagonal,
             requested_solve_kind=requested_solve_kind,
             storage_view=storage_view,
+            structure=structure,
         )
         _spsv_cache_put(
             _SPSV_CSR_PREPROCESS_CACHE,
@@ -6237,6 +6311,41 @@ def _spsv_smblk_use_persistent():
     return False
 
 
+@triton.jit
+def _spsv_csr_smblk_maca_rows(
+    V, I, P, B, X, READY, N, R: tl.constexpr, K: tl.constexpr, EPS: tl.constexpr
+):
+    # Each subgroup can publish its row while neighboring subgroups still
+    # wait. Otherwise dependencies between rows in one wave would deadlock.
+    rows = tl.program_id(0) * R + tl.arange(0, R)
+    valid = rows < N
+    start = tl.load(P + rows, valid, 0)
+    end = tl.load(P + rows + 1, valid, 0)
+    lane = tl.arange(0, K)
+    ptr = start[:, None] + lane[None, :]
+    rhs = tl.load(B + rows, valid, 0.0)
+    sums = tl.full((R, K), 0., tl.float32)
+    pending = valid
+    while tl.sum(pending.to(tl.int32), 0) > 0:
+        active = pending[:, None] & (ptr < end[:, None])
+        col = tl.load(I + ptr, active, 0)
+        dep = active & (col < rows[:, None])
+        more = tl.sum(dep.to(tl.int32), 1) > 0
+        done = pending & ~more
+        diag = tl.sum(tl.load(V + ptr, active & done[:, None] & (col == rows[:, None]), 0.), 1)
+        safe_diag = tl.where(tl.abs(diag) < EPS, 1., diag)
+        out = (rhs - tl.sum(sums, 1)) / safe_diag
+        tl.store(X + rows, tl.where(out == out, out, 0.), done)
+        tl.atomic_add(READY + rows, tl.full((R,), 1, tl.int32), done, sem="release")
+        ready = tl.atomic_add(READY + col, tl.full((R, K), 0, tl.int32), dep, sem="acquire")
+        advance = dep & (ready != 0)
+        a = tl.load(V + ptr, advance, 0.)
+        x = tl.load(X + col, advance, 0.)
+        sums += a * x
+        ptr += tl.where(advance, K, 0)
+        pending &= more
+
+
 def _triton_spsv_csr_n_lo_smblk_vector(
     data,
     indices,
@@ -6247,7 +6356,21 @@ def _triton_spsv_csr_n_lo_smblk_vector(
     lower=True,
     diag_eps=1e-12,
     ready_in=None,
+    maca_lanes=None,
 ):
+    persistent = _spsv_smblk_use_persistent()
+    if maca_lanes is not None and n_rows and not persistent:
+        x = torch.empty_like(b_vec)
+        ready = ready_in if ready_in is not None else torch.empty(
+            n_rows, dtype=torch.int32, device=b_vec.device
+        )
+        ready.zero_()
+        rows_per_wave = 64 // maca_lanes
+        _spsv_csr_smblk_maca_rows[(triton.cdiv(n_rows, rows_per_wave),)](
+            data, indices, indptr, b_vec, x, ready, n_rows,
+            rows_per_wave, maca_lanes, diag_eps, num_warps=1,
+        )
+        return x
     x = torch.zeros_like(b_vec)
     ready = ready_in if ready_in is not None else torch.zeros(
         n_rows, dtype=torch.int32, device=b_vec.device
@@ -6256,7 +6379,7 @@ def _triton_spsv_csr_n_lo_smblk_vector(
     if n_rows == 0:
         return x
     use_fp64_acc = data.dtype == torch.float64
-    if _spsv_smblk_use_persistent():
+    if persistent:
         worker_count = _spsv_alg4_worker_count(n_rows, b_vec.device, False)
         _spsv_csr_smblk_persistent_kernel[(worker_count,)](
             data,
@@ -7669,6 +7792,10 @@ def _execute_spsv_csr_plan(
                 lower=lower_eff,
                 diag_eps=diag_eps,
                 ready_in=ready_buf,
+                maca_lanes=(
+                    solve_plan.get("maca_smblk_lanes")
+                    if compute_dtype == torch.float32 else None
+                ),
                 )
             elif solve_kind == "csr_cw_levelschd":
                 x = vec_real(

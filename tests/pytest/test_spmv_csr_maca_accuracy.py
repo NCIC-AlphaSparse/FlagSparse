@@ -1,6 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""MACA auto gathers must read updated and inference tensor values."""
+"""MACA auto gathers must read mutated and inference tensor inputs."""
 
 import pytest
 import torch
@@ -53,3 +53,12 @@ def test_maca_gather_live_values(dtype, index_dtype, op, inference):
             torch.testing.assert_close(actual.cpu().to(wide), gold,
                                        rtol=2e-3 if dtype == torch.float16 else 1e-4,
                                        atol=2e-3 if dtype == torch.float16 else 1e-4)
+
+        if dtype == torch.float16 and op != "non":
+            # The half-precision transpose used to rebuild its structure on
+            # every call, so it must still observe valid edits to the indices.
+            cols_d.copy_((cols_d + 1) % 7)
+            actual = csr.flagsparse_spmv_csr_run(prepared, x, out=out)
+            torch.testing.assert_close(
+                actual.cpu().to(torch.float64), gold.roll(1), rtol=2e-3, atol=2e-3
+            )

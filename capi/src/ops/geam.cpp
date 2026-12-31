@@ -140,7 +140,7 @@ flagsparseStatus_t exclusive_scan(flagsparseHandle_t handle, const int32_t* x, i
                         "*i32:16,i32," + std::to_string(next_pow2(blocks)), 1,
                         {ptr(sums), jit::Arg::i(static_cast<int32_t>(blocks))}))
         return s;
-    return launch(handle, "_geam_scan_add_kernel", "*i32:16,*i32:16,i32,i32," + b, blocks,
+    return launch(handle, "_geam_scan_add_kernel", "*i32:16,*i32:16,i32,i32," + b + ",True", blocks,
                   {ptr(out), ptr(sums), jit::Arg::i(static_cast<int32_t>(n)),
                    jit::Arg::i(static_cast<int32_t>(blocks))});
 }

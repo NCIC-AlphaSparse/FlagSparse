@@ -1,11 +1,52 @@
-# 摩尔线程 / MUSA（S5000）：65 变体验证任务
+# 摩尔线程 / MUSA（S5000）：108 项交付验证
 
 `FLAGSPARSE_BACKEND=mthreads`。环境搭建、交付复现见 [`../MUSA.md`](../MUSA.md)。背景见本目录
 [`README.md`](README.md)。
 
 **MUSA 实现约束（用户于 2026-10-18 明确）**：算子计算内核必须使用 Triton，允许使用当前后端支持且经实测验证的 TLE 特性。禁止以手写 MUSA C++/`.mu` 内核、mcc 编译的计算库或 PyTorch 原生索引替代被测算子的计算内核。C API 主机封装、设备内存/流管理和厂商对照基线不属于计算内核；其他后端保持原实现。本文后半部保留的原生实验为撤回历史，不能用于全 Triton 验收。
 
-## optest 验证
+## 2027 Q1 全量复现
+
+按 [optest 环境准备](OPTEST_CORE_VALIDATION.md#2-准备环境) 安装依赖，在仓库根目录执行。
+按实际分配的物理卡号调整 `GPU_ID`，保留厂商 SDK 和 Python 环境。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export FLAGSPARSE_BACKEND=mthreads FLAGOS_GPU_VENDOR=mthreads
+export MUSA_HOME="${MUSA_HOME:-/usr/local/musa}"
+GPU_ID=3
+OUT=$(mktemp -d "$PWD/pytest_results_mthreads_108_XXXXXXXX")
+echo "$OUT"
+python -m tools.run_optest --delivery --gpus "$GPU_ID" --benchmark-input tests/data \
+  --h800-reference --timeout 5400 --dump-output --output-dir "$OUT/results"
+```
+
+2026-12-30 的单卡报告覆盖 17 个父算子、108 个交付变体，精度和性能各通过 108 项。
+复测时确认命令退出码为 0，检查 `$OUT/results/summary.json` 的 `accuracy_counts`
+和 `performance_counts`，并核对有无缺失基线。以下路径相对于 `$OUT/results`。
+
+S5000 上的精度由 pytest 验证，性能由 C API 和 muSPARSE 测量。以下 5 项在缺少有效的 muSPARSE
+基线且 FlagSparse 通过精度校验时，使用本机 PyTorch-MUSA 组合基线。组合实现仅用于对照，
+需先通过 CPU 参考校验，计时不含索引准备。检查 `capi_performance/` 下的
+`spmv_benchmark.json`、`spmm_benchmark.json` 中的 `baseline` 和 `vendor_baseline`。
+
+- `spmv_csc_i8f32_int_non`
+- `spmv_csr_f16_int_trans`
+- `spmm_coo_i8f32_int_non_non_row`
+- `spmm_csr_i8i32_int_non_trans_row`
+- `spmm_csr_f16f32_int_non_trans_row`
+
+2026-12-30 的 S5000 报告中，5 项标记为 `pytorch_musa_composed`，36 项使用 H800 折算。
+复测时按本次报告的实际基线分类，避免把折算值算作本机实测。
+
+SpSV 在分析阶段构建依赖分层，双方只计求解，预热 1 次、正式运行 3 次取中位数。
+C API 从输入的左上方阵提取下三角并重建对角，因此包含 `GL7d14`。
+该轮报告的部分 muSPARSE 1.5.1 求解时间达到数十秒，建议用
+`--ops spsv_csr_f32_int_non,spsv_coo_f32_int_non` 在空闲卡上单独复测。
+检查 `capi_performance/spsv_benchmark.json` 中的 `median_ms`、`baseline_ms`
+和双方精度，避免将纯求解的加速比与包含分析的结果直接比较。
+
+## optest 冒烟验证
 
 MUSA 的 optest 精度由 pytest 运行，性能由 C API/CTest 运行并对照 muSPARSE。C API 没有测量或没有本机基线的变体，按 split runner 的规则回退到 Python benchmark，再由 `--h800-reference` 补充可比基线。
 
@@ -16,7 +57,7 @@ python -m tools.run_optest --delivery --gpus 0 --quick \
   --dump-output --output-dir pytest_results_optest_mthreads
 ```
 
-C API 从目录读取 `.mtx` 文件。只验证 `wave.mtx` 时，`--benchmark-input` 传一个只含该矩阵的目录。全量复测时省略 `--ops` 和 `--quick`，并传入 `--benchmark-input tests/data --h800-reference`。MUSA optest 会构建 C API，在 `capi_performance/` 保存 muSPARSE 原始结果，合并后的 105 项报告仍写入 `summary.json`。`--gpus` 为 pytest 选择卡，C API 使用列表中的第一张卡。没有可用 `MUSA_HOME` 或 muSPARSE 时，先按本文件第 2 节准备 SDK。
+C API 从目录读取 `.mtx` 文件。只验证 `wave.mtx` 时，`--benchmark-input` 传一个只含该矩阵的目录。全量复测时省略 `--ops` 和 `--quick`，并传入 `--benchmark-input tests/data --h800-reference`。MUSA optest 会构建 C API，在 `capi_performance/` 保存 muSPARSE 原始结果，合并后的 108 项报告写入 `summary.json`。`--gpus` 为 pytest 选择卡，C API 使用列表中的第一张卡。没有可用 `MUSA_HOME` 或 muSPARSE 时，先按本文件第 2 节准备 SDK。
 
 ## 2026-11-04：H800 参照扩到 105 变体，重跑补 17 个 NoBaseline；3 条 Python 慢路径待上卡排查
 

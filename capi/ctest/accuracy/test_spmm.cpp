@@ -240,14 +240,22 @@ MixedRunResult<In, Out> run_spmm_mixed(flagsparseHandle_t handle,
                                        flagsparseDataType_t input_type,
                                        flagsparseDataType_t output_type,
                                        const std::vector<In>& a_values,
-                                       const std::vector<In>& b_values) {
-    constexpr int64_t m = 3, k = 4, n = 3;
+                                       const std::vector<In>& b_values,
+                                       bool unsorted_coo = false) {
+    constexpr int64_t m = 3, k = 4;
+    const int64_t n = static_cast<int64_t>(b_values.size()) / k;
     const std::vector<int32_t> indptr{0, 2, 3, 5};
-    const std::vector<int32_t> rows{0, 0, 1, 2, 2};
-    const std::vector<int32_t> cols{0, 2, 1, 0, 3};
+    std::vector<int32_t> rows{0, 0, 1, 2, 2};
+    std::vector<int32_t> cols{0, 2, 1, 0, 3};
+    auto values = a_values;
+    if (unsorted_coo) {
+        std::swap(rows.front(), rows.back());
+        std::swap(cols.front(), cols.back());
+        std::swap(values.front(), values.back());
+    }
     std::vector<Out> c_values(static_cast<std::size_t>(m * n), static_cast<Out>(37));
 
-    DeviceBuffer d_val = DeviceBuffer::from(a_values);
+    DeviceBuffer d_val = DeviceBuffer::from(values);
     DeviceBuffer d_ptr = DeviceBuffer::from(indptr);
     DeviceBuffer d_row = DeviceBuffer::from(rows);
     DeviceBuffer d_col = DeviceBuffer::from(cols);
@@ -620,6 +628,25 @@ TEST_F(SpMMAccuracy, CooInt8ToInt32MixedPrecision) {
     ASSERT_EQ(r.status, FLAGSPARSE_STATUS_SUCCESS);
     EXPECT_EQ(r.buffer_size, 0u);
     EXPECT_EQ(r.values, (std::vector<int32_t>{4, 3, -6, 9, 0, 6, -6, 14, -6}));
+}
+
+TEST_F(SpMMAccuracy, UnsortedCooInt8ToFloat32EightColumns) {
+    const std::vector<std::int8_t> a{2, -1, 3, 4, -2};
+    const std::vector<std::int8_t> row{1, 2, -1, 3, 0, 2, -2, 1};
+    std::vector<std::int8_t> b;
+    for (const int factor : {1, 2, 3, 4}) {
+        for (const auto x : row) b.push_back(static_cast<std::int8_t>(factor * x));
+    }
+    std::vector<float> expected;
+    for (const float factor : {-1.f, 6.f, -4.f}) {
+        for (const auto x : row) expected.push_back(factor * x);
+    }
+    const auto r = run_spmm_mixed<std::int8_t, float>(
+        handle.h, FLAGSPARSE_FORMAT_COO, FLAGSPARSE_R_8I, FLAGSPARSE_R_32F, a, b,
+        /*unsorted_coo=*/true);
+    ASSERT_EQ(r.status, FLAGSPARSE_STATUS_SUCCESS);
+    EXPECT_EQ(r.buffer_size, 0u);
+    EXPECT_EQ(r.values, expected);
 }
 
 TEST_F(SpMMAccuracy, Float64MatchesHostReference) {
@@ -1131,7 +1158,7 @@ TEST_F(SpMMAccuracy, CooRejectsUnsortedRows) {
 TEST_F(SpMMAccuracy, Complex64TransposeAndConjugateTranspose) {
     using C = std::complex<float>;
     using cd = std::complex<double>;
-    const int64_t m = 53, k = 41, n = 6;
+    const int64_t m = 53, k = 41, n = 8;
     std::vector<int32_t> ptr{0}, cols, rows;
     std::vector<C> vals;
     for (int64_t r = 0; r < m; ++r) {

@@ -1134,8 +1134,11 @@ def _spmv_csc_via_mixed(data, indices, indptr, x, shape, op_code, out, out_dtype
             meta = {"route": "cuda_csc_int_gather", "compute_ms": elapsed, "op_total_ms": elapsed}
             return (y, elapsed, meta) if return_time else (y, meta)
         return y, elapsed
-    if ((_is_maca_runtime() or _is_iluvatar_runtime()) and data.dtype == torch.int8
-            and _mixed_spmx._requested_out_dtype(out, out_dtype) in (None, torch.int32)):
+    requested_dtype = _mixed_spmx._requested_out_dtype(out, out_dtype)
+    if data.dtype == torch.int8 and (
+        (_is_maca_runtime() and requested_dtype in (None, torch.int32, torch.float32))
+        or (_is_iluvatar_runtime() and requested_dtype in (None, torch.int32))
+    ):
         from . import _spmv_csr_transpose
         from ._spmv_csc_maca import int_gather
 
@@ -1154,6 +1157,8 @@ def _spmv_csc_via_mixed(data, indices, indptr, x, shape, op_code, out, out_dtype
             raise ValueError("out shape/device must match the CSC SpMV result")
         t0 = _mixed_spmx._start(timed)
         sources, options = (indices, indptr), (n_rows, n_cols, trans)
+        if _is_maca_runtime():
+            options += (torch.cuda.current_stream(data.device),)
         cache = _ILUVATAR_CSC_INT_CACHE if _is_iluvatar_runtime() else _MACA_CSC_INT_CACHE
         plan = cache.get(sources, options)
         if plan is None:
@@ -1175,6 +1180,9 @@ def _spmv_csc_via_mixed(data, indices, indptr, x, shape, op_code, out, out_dtype
                 )
                 state.update(int_source=data, int_version=version, int_plan=mixed_plan)
             y = _mixed_spmx.spmv_csr_mixed_prepared(state["int_plan"], x, out=out)
+        elif result_dtype == torch.float32:
+            target = torch.empty(length, dtype=result_dtype, device=data.device)
+            y = _spmv_csr_transpose.gather(data, x, plan, length, out=target)
         else:
             y = int_gather(data, x, plan, length, result_dtype, out)
         y = _mixed_spmx._finish(y, out, t0, timed)

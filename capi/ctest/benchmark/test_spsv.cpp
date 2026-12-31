@@ -36,7 +36,14 @@ using namespace fstest;
 
 namespace {
 
-BenchReport g_report("spsv");
+BenchReport make_report() {
+    // A single muSPARSE SpSV solve can take seconds on the MUSA delivery corpus.
+    // Use the same shorter sample budget for FlagSparse and the vendor.
+    if (std::string(flagsparseGetBackendName()) == "musa") return BenchReport("spsv", 1, 3);
+    return BenchReport("spsv");
+}
+
+BenchReport g_report = make_report();
 
 }  // namespace
 
@@ -180,8 +187,8 @@ TEST(SpsvBenchmark, CsrOverCorpus) {
                     [&](bool relaxed) { return ratio_against(y.get(), ref, dt, relaxed); },
                     [&](baseline::Timing* t) {
                         return baseline::spsv_csr(bA, x.get(), y.get(), sc.alpha(dt),
-                                                  fill, diag, NT, BenchReport::kWarmup,
-                                                  BenchReport::kIters, t);
+                                                  fill, diag, NT, g_report.warmup(),
+                                                  g_report.iters(), t);
                     },
                     2.0 * static_cast<double>(L.nnz));
                 teardown();

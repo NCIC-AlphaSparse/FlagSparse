@@ -3,6 +3,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ using namespace flagsparse;
 
 namespace {
 constexpr int kBlock = 256;
+constexpr int kSmallComplexBlock = 32;
 
 flagsparseStatus_t validate(flagsparseHandle_t handle, flagsparseConstSpVecDescr_t vecX,
                             flagsparseConstDnVecDescr_t vecY, const void* alpha,
@@ -60,6 +62,23 @@ flagsparseStatus_t launch(flagsparseHandle_t handle, const void* alpha,
     const std::string vt = X->value_type == FLAGSPARSE_R_16F ? "fp16" : "fp32";
     const char* it = triton_index_dtype(X->idx_type);
     std::string err;
+    if (complex && X->nnz > 0 && Y->size <= kSmallComplexBlock &&
+        std::strcmp(adaptor::backend_name(), "musa") == 0) {
+        const std::vector<jit::Arg> args{
+            jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(Y->values)),
+            jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(X->values)),
+            jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(X->indices)),
+            jit::Arg::i(static_cast<int32_t>(Y->size)),
+            jit::Arg::i(static_cast<int32_t>(X->nnz)),
+            jit::Arg::f(a_re), jit::Arg::f(a_im), jit::Arg::f(b_re), jit::Arg::f(b_im)};
+        const std::string sig = "*fp32:16,*fp32:16,*" + std::string(it) +
+                                ":16,i32,i32,fp32,fp32,fp32,fp32," +
+                                std::to_string(kSmallComplexBlock);
+        const auto status = jit::launch(jit::codegen_module("axpby.py"), "axpby_complex_small",
+                                        sig, ctx(handle)->stream, 1, 1, 1, 1, 1, args, &err);
+        if (status != FLAGSPARSE_STATUS_SUCCESS) ctx(handle)->last_error = err;
+        return status;
+    }
     std::vector<jit::Arg> scale{
         jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(Y->values)),
         jit::Arg::i(static_cast<int32_t>(Y->size)), jit::Arg::f(b_re)};

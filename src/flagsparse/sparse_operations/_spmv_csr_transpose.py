@@ -16,6 +16,21 @@ from ._common import (
     _is_mthreads_runtime,
     _is_rocm_runtime,
 )
+from ._rocm_sparse_cache import TensorPlanCache
+
+
+_MACA_HALF_TRANSPOSE_CACHE = TensorPlanCache()
+
+
+def prepare_maca_half(indices, indptr, shape):
+    stream = torch.cuda.current_stream(indices.device)
+    sources = (indices, indptr)
+    options = (*shape, stream)
+    plan = _MACA_HALF_TRANSPOSE_CACHE.get(sources, options)
+    if plan is None:
+        plan = prepare(indices, indptr, shape)
+        _MACA_HALF_TRANSPOSE_CACHE.put(sources, options, plan)
+    return plan
 
 
 def prepare(indices, indptr, shape):
@@ -247,13 +262,23 @@ def gather(values, x, plan, n_rows, conjugate=False, out=None):
         except RuntimeError:
             version = None
         if version is not None:
-            if cache.get("version") != version or cache.get("source") is not values:
+            # MACA only reuses a value reorder on the stream that produced it.
+            if maca:
+                stream = torch.cuda.current_stream(values.device)
+                current = cache.get("maca_values")
+                if current is None or current[:3] != (id(values), version, stream):
+                    current = (id(values), version, stream, values,
+                               _gather_values(values, order).contiguous())
+                    cache["maca_values"] = current
+                values = current[-1]
+            elif cache.get("version") != version or cache.get("source") is not values:
                 cache.update(
                     source=values,
                     version=version,
                     values=_gather_values(values, order).contiguous(),
                 )
-            values = cache["values"]
+            if not maca:
+                values = cache["values"]
             order = None
     if _is_iluvatar_runtime() and complex_values and order is None:
         from . import _spmv_iluvatar_ell
@@ -498,6 +523,11 @@ def _scatter(V, I, P, X, Y, M: tl.constexpr, COMPLEX: tl.constexpr,
 
 
 def compute(prepared, x, out=None):
+    if prepared.data.dtype == torch.float16 and _is_maca_runtime():
+        plan = prepare_maca_half(
+            prepared.kernel_indices, prepared.kernel_indptr, prepared.shape
+        )
+        return gather(prepared.data, x, plan, prepared.n_cols, out=out)
     if prepared.transpose_plan is not None:
         if _is_rocm_runtime() and prepared.data.dtype in (torch.float32, torch.complex64):
             from . import _spmv_rocm

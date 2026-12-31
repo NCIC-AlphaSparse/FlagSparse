@@ -286,12 +286,12 @@ bool BenchReport::measure(BenchRow row, const std::function<flagsparseStatus_t()
         rows_.push_back(std::move(row));
         return false;
     }
-    for (int i = 0; i < kWarmup; ++i) once();
+    for (int i = 0; i < warmup_; ++i) once();
     dev_sync();
 
     std::vector<double> samples;
-    samples.reserve(kIters);
-    for (int i = 0; i < kIters; ++i) {
+    samples.reserve(iters_);
+    for (int i = 0; i < iters_; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
         once();
         dev_sync();
@@ -374,7 +374,7 @@ bool BenchReport::measure_vs_baseline(
     // 3. Our timing. Done even when the answer is out of tolerance: a wrong
     //    result that is also slow is worth knowing about, and the row records
     //    both rather than hiding the timing behind the accuracy verdict.
-    for (int i = 0; i < kWarmup; ++i) {
+    for (int i = 0; i < warmup_; ++i) {
 #if defined(FLAGSPARSE_MUSA_BASELINE_EXTENSIONS)
         if (prepare) { prepare(); dev_sync(); }
 #endif
@@ -382,8 +382,8 @@ bool BenchReport::measure_vs_baseline(
     }
     dev_sync();
     std::vector<double> samples;
-    samples.reserve(kIters);
-    for (int i = 0; i < kIters; ++i) {
+    samples.reserve(iters_);
+    for (int i = 0; i < iters_; ++i) {
 #if defined(FLAGSPARSE_MUSA_BASELINE_EXTENSIONS)
         if (prepare) { prepare(); dev_sync(); }
 #endif
@@ -559,7 +559,7 @@ void BenchReport::write() const {
     out << "  \"env\": {\"backend\": \"" << flagsparseGetBackendName()
         << "\", \"arch\": \"" << device_arch()
         << "\", \"version\": " << FLAGSPARSE_VERSION << "},\n";
-    out << "  \"config\": {\"warmup\": " << kWarmup << ", \"iters\": " << kIters
+    out << "  \"config\": {\"warmup\": " << warmup_ << ", \"iters\": " << iters_
         << ", \"statistic\": \"median\"},\n";
     out << "  \"result\": [\n";
     for (std::size_t i = 0; i < rows_.size(); ++i) {

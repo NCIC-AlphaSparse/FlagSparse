@@ -49,6 +49,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.delivery_variants import load_delivery_variants  # noqa: E402
+from tools.musa_pytorch_baseline import BASELINE as MUSA_PYTORCH_BASELINE  # noqa: E402
 
 # Verbatim from run_flagsparse_pytest.py -- if that table changes this must too.
 STATUS_TO_FLAGGEMS = {
@@ -301,7 +302,7 @@ def main():
             ]
 
             dt = flag_gems_dtype(vrows[0].get("dtype", "?"))
-            det, sp, no_base = {}, [], []
+            det, sp, no_base, baselines = {}, [], [], set()
             for r in vrows:
                 if r.get("status") != "ok":
                     continue
@@ -321,6 +322,10 @@ def main():
                         det[shape_key(r)][key] = r[key]
                 if r.get("speedup"):
                     sp.append(float(r["speedup"]))
+                    if r.get("baseline"):
+                        baselines.add(r["baseline"])
+                        if r["baseline"] == MUSA_PYTORCH_BASELINE:
+                            det[shape_key(r)]["baseline"] = MUSA_PYTORCH_BASELINE
                 elif r.get("baseline_status") != "ok" and r.get("accuracy") in (
                     "pass",
                     "pass_relaxed",
@@ -352,6 +357,8 @@ def main():
                 "details": det,
                 "speedup": sum(sp) / len(sp) if sp else 0.0,
             }
+            if MUSA_PYTORCH_BASELINE in baselines:
+                dt_data["baseline"] = ", ".join(sorted(baselines))
             if failed_rows:
                 dt_data["failed_rows"] = [shape_key(r) for r in failed_rows]
             if no_baseline:

@@ -286,6 +286,12 @@ def run_capi_benchmark(
          "-R", pattern, "--output-on-failure"],
         env=env,
     )
+    if args.backend == "mthreads":
+        from tools.musa_pytorch_baseline import VARIANTS
+
+        if VARIANTS.keys() & set(selected_variants):
+            run([sys.executable, "-m", "tools.musa_pytorch_baseline",
+                 str(bench_out.resolve()), str(matrix_dir)], env=env)
     run([sys.executable, str(CAPI_SRC_DIR / "tools" / "write_summary.py"),
          "--bench-dir", str(bench_out), "--out", str(bench_out)])
     all_variants = {variant["id"] for variant in load_delivery_variants()}

@@ -36,6 +36,7 @@ import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 
 from flagsparse.sparse_operations.mixed_spmx import (  # noqa: E402,F401
+    _coo_spmm_mixed_batched_f32,
     _coo_spmm_mixed_kernel,
     _coo_spmv_atomic_kernel,
     _coo_spmv_real_by_complex_atomic_kernel,
@@ -170,6 +171,7 @@ __all__ = [
     "_coo_spmv_atomic_kernel",
     "_csr_spmm_mixed_kernel",
     "_coo_spmm_mixed_kernel",
+    "_coo_spmm_mixed_batched_f32",
     "csr_spmv_mixed_i32acc",
     "csr_spmv_mixed_f32acc",
     "coo_spmv_atomic_i32acc",

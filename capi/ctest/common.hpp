@@ -313,9 +313,16 @@ struct BenchRow {
 class BenchReport {
   public:
     // `op` names the JSON: $FLAGSPARSE_BENCH_OUT/<op>_benchmark.json
-    explicit BenchReport(std::string op) : op_(std::move(op)) {}
+    static constexpr int kWarmup = 10;
+    static constexpr int kIters = 100;
 
-    // Warm up, time `once` kIters times, record the median. `flops` is the work
+    explicit BenchReport(std::string op, int warmup = kWarmup, int iters = kIters)
+        : op_(std::move(op)), warmup_(warmup), iters_(iters) {}
+
+    int warmup() const { return warmup_; }
+    int iters() const { return iters_; }
+
+    // Warm up, time `once` for the configured sample count, record the median. `flops` is the work
     // one call does, for the GFLOPS column; pass 0 to leave it blank.
     //
     // The first call is made outside the samples on purpose: it pays JIT
@@ -374,11 +381,10 @@ class BenchReport {
     void write() const;
     std::size_t size() const { return rows_.size(); }
 
-    static constexpr int kWarmup = 10;
-    static constexpr int kIters = 100;
-
   private:
     std::string op_;
+    int warmup_;
+    int iters_;
     std::vector<BenchRow> rows_;
 };
 

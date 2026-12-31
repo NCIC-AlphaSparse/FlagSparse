@@ -282,6 +282,47 @@ def sparse_gather_spmv_f32(V, P, ORDER, COLS, B, C, ar, ai, br, bi, M, N,
 
 
 @triton.jit
+def sparse_gather_spmm_c32_packed(V, P, ORDER, COLS, B, C, M, ar, ai, br, bi,
+                                  R: tl.constexpr, K: tl.constexpr, CONJ: tl.constexpr,
+                                  UNIT_ALPHA: tl.constexpr, HAS_BETA: tl.constexpr):
+    rows = tl.program_id(0) * R + tl.arange(0, R)
+    active = rows < M
+    starts = tl.load(P + rows, active, other=0)
+    ends = tl.load(P + rows + 1, active, other=0)
+    slots = tl.arange(0, K)
+    parts = tl.arange(0, 16)
+    real_lane = parts % 2 == 0
+    # FP64 products and sums preserve small terms under cancellation.
+    acc = tl.zeros((R, K, 16), tl.float64)
+    for offset in range(0, tl.max(ends - starts, 0), K):
+        pos = starts[:, None] + offset + slots[None, :]
+        valid = active[:, None] & (pos < ends[:, None])
+        src = tl.load(ORDER + pos, valid, other=0)
+        col = tl.load(COLS + pos, valid, other=0)
+        vr = tl.load(V + 2 * src, valid, other=0.).to(tl.float64)
+        vi = tl.load(V + 2 * src + 1, valid, other=0.).to(tl.float64)
+        if not CONJ:
+            vi = -vi
+        bp = B + 16 * col[:, :, None]
+        dense = tl.load(bp + parts[None, None, :], valid[:, :, None], other=0.).to(tl.float64)
+        swapped = tl.load(bp + (parts ^ 1)[None, None, :], valid[:, :, None], other=0.).to(tl.float64)
+        signed_vi = tl.where(real_lane[None, None, :], vi[:, :, None], -vi[:, :, None])
+        acc += vr[:, :, None] * dense + signed_vi * swapped
+    result = tl.sum(acc, 1)
+    out = C + 16 * rows[:, None] + parts[None, :]
+    real, imag = tl.split(tl.reshape(result, (R, 8, 2)))
+    if not UNIT_ALPHA:
+        real, imag = ar * real - ai * imag, ar * imag + ai * real
+    if HAS_BETA:
+        previous = tl.load(out, active[:, None], other=0.).to(tl.float64)
+        previous_real, previous_imag = tl.split(tl.reshape(previous, (R, 8, 2)))
+        real += br * previous_real - bi * previous_imag
+        imag += br * previous_imag + bi * previous_real
+    result = tl.reshape(tl.join(real, imag), (R, 16))
+    tl.store(out, result, active[:, None])
+
+
+@triton.jit
 def sparse_gather_spmm_stream_f32(V, P, ORDER, COLS, B, C, ar, ai, br, bi, M, N,
                                   SBK, SBN, SCM, SCN,
                                   R: tl.constexpr, K: tl.constexpr, BN: tl.constexpr,

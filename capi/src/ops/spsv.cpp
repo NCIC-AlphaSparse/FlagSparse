@@ -20,16 +20,19 @@
 // scratch handed to _analysis has to be remembered somewhere. That somewhere is
 // the SpSV descriptor.
 //
-// The route is chain-wave: workers take rows from an atomic counter and spin on
+// The chain-wave route takes rows from an atomic counter and spins on
 // a per-row ready flag until every dependency has been published. One launch
 // solves the whole system -- no level-by-level dispatch, and no level analysis
 // to compute. Over-subscribing workers cannot deadlock, because a program only
 // ever waits on rows with a LOWER logical index and those can only have been
 // claimed by a program that already ran its atomic_add, i.e. a resident one.
+// MUSA FP32 CSR/COO can instead compute dependency levels during analysis and
+// solve each level in stream order, without polling.
 
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -58,6 +61,8 @@ bool is_sell_alg(flagsparseSpSVAlg_t alg) {
 }
 constexpr int kNumWarps = 1;
 constexpr int kNumStages = 1;
+constexpr int kLevelRows = 4;
+constexpr int kLevelEntries = 8;
 
 // Internal shape of flagsparseSpSVDescr_t.
 struct SpSVDescr {
@@ -67,6 +72,8 @@ struct SpSVDescr {
     // SpSV_solve takes the alg again, but the SELL routes differ in how the
     // scratch is USED, so the one analysis ran with is what the solve must use.
     flagsparseSpSVAlg_t analysed_alg = FLAGSPARSE_SPSV_ALG_DEFAULT;
+    flagsparseFillMode_t level_fill = FLAGSPARSE_FILL_MODE_LOWER;
+    std::vector<int32_t> level_offsets;
     bool analysed = false;
 };
 
@@ -94,14 +101,27 @@ flagsparseStatus_t read_scalar(flagsparseHandle_t handle, const void* p,
     }
 }
 
-// [ ready flags : n_rows int32 | row counter : 1 int32 ] and, for COO, the
-// row-offsets array that makes it addressable as CSR: another n_rows + 1 int32.
 // [ ready flags : n_rows int32 | row counter : 1 int32 ] for every format, plus
 // for COO the row-offsets array that makes it addressable as CSR. Sliced-ELL
 // needs no extra: its slice offsets already describe the structure.
+size_t chain_scratch_bytes(const SpMatDescr* A) {
+    const size_t base = static_cast<size_t>(A->rows + 1) * sizeof(int32_t);
+    return A->format == FLAGSPARSE_FORMAT_COO ? base * 2 : base;
+}
+
+bool use_level_schedule(const SpMatDescr* A) {
+    return is_musa_backend() && A->value_type == FLAGSPARSE_R_32F &&
+           (A->format == FLAGSPARSE_FORMAT_CSR || A->format == FLAGSPARSE_FORMAT_COO) &&
+           A->offsets_type == FLAGSPARSE_INDEX_32I && A->indices_type == FLAGSPARSE_INDEX_32I &&
+           A->rows > 0 && A->rows <= INT32_MAX - kLevelRows &&
+           A->nnz <= INT32_MAX - kLevelEntries;
+}
+
 size_t scratch_bytes(const SpMatDescr* A) {
-    const size_t base = static_cast<size_t>(A->rows + 1) * sizeof(std::int32_t);
-    return (A->format == FLAGSPARSE_FORMAT_COO) ? base * 2 : base;
+    // Keep the level order separate from the chain-wave flags so a solve with
+    // a different fill mode can still use the chain-wave path.
+    return chain_scratch_bytes(A) +
+           (use_level_schedule(A) ? static_cast<size_t>(A->rows) * sizeof(int32_t) : 0);
 }
 
 // A row-sorted COO plus that offsets array IS a CSR matrix -- same column
@@ -113,6 +133,84 @@ SpMatDescr csr_view_of_coo(const SpMatDescr* A, void* offsets) {
     view.offsets = offsets;
     view.offsets_type = FLAGSPARSE_INDEX_32I;
     return view;
+}
+
+flagsparseStatus_t build_level_schedule(const SpMatDescr& A, adaptor::DevicePtr row_map,
+                                        std::vector<int32_t>& level_offsets) {
+    const auto rows = static_cast<int32_t>(A.rows);
+    std::vector<int32_t> offsets(static_cast<size_t>(rows) + 1, 0);
+    std::vector<int32_t> columns(static_cast<size_t>(A.nnz));
+    if (!columns.empty()) {
+        if (auto s = adaptor::memcpy_d2h(offsets.data(),
+                reinterpret_cast<adaptor::DevicePtr>(A.offsets), offsets.size() * sizeof(int32_t))) {
+            return s;
+        }
+        if (auto s = adaptor::memcpy_d2h(columns.data(),
+                reinterpret_cast<adaptor::DevicePtr>(A.indices), columns.size() * sizeof(int32_t))) {
+            return s;
+        }
+    }
+
+    const bool lower = A.fill_mode == FLAGSPARSE_FILL_MODE_LOWER;
+    std::vector<int32_t> levels(rows, 0);
+    std::vector<int32_t> counts;
+    for (int32_t logical_row = 0; logical_row < rows; ++logical_row) {
+        const int32_t row = lower ? logical_row : rows - 1 - logical_row;
+        const int32_t begin = offsets[row], end = offsets[row + 1];
+        if (begin < 0 || end < begin || end > A.nnz) return FLAGSPARSE_STATUS_INVALID_VALUE;
+        int32_t level = 0;
+        for (int32_t p = begin; p < end; ++p) {
+            const int32_t col = columns[p];
+            if (col < 0 || col >= rows || (p > begin && col <= columns[p - 1])) {
+                return FLAGSPARSE_STATUS_INVALID_VALUE;
+            }
+            if (lower ? col < row : col > row) level = std::max(level, levels[col] + 1);
+        }
+        levels[row] = level;
+        if (static_cast<size_t>(level) >= counts.size()) counts.resize(level + 1, 0);
+        ++counts[level];
+    }
+
+    level_offsets.resize(counts.size() + 1);
+    level_offsets[0] = 0;
+    std::partial_sum(counts.begin(), counts.end(), level_offsets.begin() + 1);
+    std::copy(level_offsets.begin(), level_offsets.end() - 1, counts.begin());
+    std::vector<int32_t> order(rows);
+    for (int32_t row = 0; row < rows; ++row) order[counts[levels[row]]++] = row;
+    return adaptor::memcpy_h2d(row_map, order.data(), order.size() * sizeof(int32_t));
+}
+
+flagsparseStatus_t solve_level_schedule(flagsparseHandle_t handle, const SpMatDescr& A,
+                                        const DnVecDescr* X, const DnVecDescr* Y, float alpha,
+                                        adaptor::DevicePtr row_map,
+                                        const std::vector<int32_t>& level_offsets) {
+    const std::string module = jit::codegen_module("spsv.py");
+    // The scratch-backed COO offsets and row map can start at any int32 boundary.
+    std::string sig = "*fp32:16,*i32:16,*i32,*fp32:16,*fp32:16,*i32,fp32,i32,i32,";
+    sig += A.fill_mode == FLAGSPARSE_FILL_MODE_LOWER ? "True," : "False,";
+    sig += A.diag_type == FLAGSPARSE_DIAG_TYPE_UNIT ? "True," : "False,";
+    sig += A.nnz == 0 ? "True," : "False,";
+    sig += std::to_string(kLevelRows) + "," + std::to_string(kLevelEntries);
+    std::vector<jit::Arg> args{
+        jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(A.values)),
+        jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(A.indices)),
+        jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(A.offsets)),
+        jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(X->values)),
+        jit::Arg::ptr(reinterpret_cast<adaptor::DevicePtr>(Y->values)),
+        jit::Arg::ptr(row_map), jit::Arg::f(alpha), jit::Arg::i(0), jit::Arg::i(0)};
+    std::string err;
+    for (size_t level = 1; level < level_offsets.size(); ++level) {
+        const int32_t begin = level_offsets[level - 1], end = level_offsets[level];
+        args[7].i32 = begin;
+        args[8].i32 = end;
+        if (auto status = jit::launch(module, "spsv_f32_level", sig, ctx(handle)->stream,
+                                      (end - begin + kLevelRows - 1) / kLevelRows, 1, 1,
+                                      kNumWarps, kNumStages, args, &err)) {
+            ctx(handle)->last_error = err;
+            return status;
+        }
+    }
+    return FLAGSPARSE_STATUS_SUCCESS;
 }
 
 flagsparseStatus_t validate(flagsparseHandle_t handle, flagsparseOperation_t opA,
@@ -343,6 +441,13 @@ flagsparseStatus_t solve(flagsparseHandle_t handle, const void* alpha,
             : *A0;
     const SpMatDescr* A = &view;
 
+    if (!d->level_offsets.empty() && d->level_fill == A->fill_mode) {
+        const auto row_map = reinterpret_cast<adaptor::DevicePtr>(d->buffer) +
+                             chain_scratch_bytes(A0);
+        return solve_level_schedule(handle, *A, X, Y, static_cast<float>(alpha_re),
+                                    row_map, d->level_offsets);
+    }
+
     // The ready flags and the row counter must start at zero; the kernel only
     // ever sets flags, it never clears them.
     // Only the flags and the counter are cleared -- the offsets region, if any,
@@ -451,8 +556,6 @@ flagsparseStatus_t flagsparseSpSV_bufferSize(
                                             alg, spsvDescr)) {
             return s;
         }
-        // One ready flag per row plus the shared row counter. No level table:
-        // the chain-wave route discovers the order at run time.
         *bufferSize = scratch_bytes(spmat(matA));
         return FLAGSPARSE_STATUS_SUCCESS;
     });
@@ -471,17 +574,19 @@ flagsparseStatus_t flagsparseSpSV_analysis(
         }
         auto* A = const_cast<SpMatDescr*>(spmat(matA));
         if (A->rows > 0 && externalBuffer == nullptr) return FLAGSPARSE_STATUS_INVALID_VALUE;
+        auto* d = spsv(spsvDescr);
+        d->analysed = false;
+        d->level_offsets.clear();
 
         // Sliced-ELL carries its own structure: slice offsets plus padding, and
         // the format already requires exactly one diagonal per row with padding
         // trailing. There is no CSR view to build and no column order to check.
         if (A->format == FLAGSPARSE_FORMAT_SLICED_ELL) {
-            auto* sell = spsv(spsvDescr);
-            sell->buffer = externalBuffer;
-            sell->analysed_matrix = static_cast<const void*>(A);
-            sell->analysed_op = opA;
-            sell->analysed_alg = alg;
-            sell->analysed = true;
+            d->buffer = externalBuffer;
+            d->analysed_matrix = static_cast<const void*>(A);
+            d->analysed_op = opA;
+            d->analysed_alg = alg;
+            d->analysed = true;
             return FLAGSPARSE_STATUS_SUCCESS;
         }
 
@@ -495,12 +600,20 @@ flagsparseStatus_t flagsparseSpSV_analysis(
         }
         // The one structural requirement the kernel cannot check for itself: it
         // scans a row up to the diagonal, so an unsorted row stops early.
-        if (flagsparseStatus_t s = check_csr_columns_sorted(&checked)) {
+        flagsparseStatus_t structure;
+        if (use_level_schedule(A)) {
+            const auto row_map = reinterpret_cast<adaptor::DevicePtr>(externalBuffer) +
+                                 chain_scratch_bytes(A);
+            structure = build_level_schedule(checked, row_map, d->level_offsets);
+            d->level_fill = A->fill_mode;
+        } else {
+            structure = check_csr_columns_sorted(&checked);
+        }
+        if (structure != FLAGSPARSE_STATUS_SUCCESS) {
             ctx(handle)->last_error =
                 "SpSV needs column indices sorted ascending within each row.";
-            return s;
+            return structure;
         }
-        auto* d = spsv(spsvDescr);
         d->buffer = externalBuffer;
         d->analysed_matrix = static_cast<const void*>(A);
         d->analysed_op = opA;
